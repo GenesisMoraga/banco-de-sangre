@@ -3,7 +3,7 @@
 import csv
 from collections import Counter
 from dataclasses import replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from django.db import DataError
@@ -29,7 +29,9 @@ from blood_bank.services.dataset_import import (
     ImportSummary,
     import_dataset,
 )
+from blood_bank.services.inventory import ClockRegressionError
 from blood_bank.tests.builders import create_event
+from blood_bank.tests.integration.test_inventory import inventory_lock_held_here
 from blood_bank.tests.integrity import assert_invariants
 from config.paths import ORIGINAL_DATASET_DIR
 
@@ -293,3 +295,39 @@ def test_33_the_import_instant_must_be_timezone_aware():
     with pytest.raises(ValueError):
         import_dataset(SYNTHETIC, now=lambda: datetime(2026, 12, 16, 8, 0))  # noqa: DTZ001
     assert all(rows == [] for rows in snapshot().values())
+
+
+def test_33_the_import_instant_is_read_under_the_inventory_lock():
+    def now() -> datetime:
+        assert inventory_lock_held_here()
+        return IMPORT_AT
+
+    assert import_dataset(SYNTHETIC, now=now).units == 2
+
+
+def test_33_an_import_with_nothing_new_never_fails_for_an_earlier_instant():
+    """The monotonic guard runs on the first timestamped write: an import that writes nothing
+    does not check it (plan 1.2)."""
+    import_original()
+    before = snapshot()
+
+    assert import_original(at=IMPORT_AT - timedelta(days=1)) == ImportSummary(0, 0, 0, 0, 0)
+    assert snapshot() == before
+
+
+def test_33_new_units_imported_before_the_latest_recorded_instant_write_nothing():
+    import_dataset(SYNTHETIC, now=lambda: LATER)
+    before = snapshot()
+    new_unit = UnitRecord(
+        "B-3", BloodGroup.B_NEG, Component.RED_CELLS, date(2026, 12, 12), UnitStatus.AVAILABLE
+    )
+    new_donor = DonorRecord("D-9", BloodGroup.O_POS, date(2026, 5, 2), False)
+    extended = Dataset(
+        donors=(*SYNTHETIC.donors, new_donor),
+        facilities=SYNTHETIC.facilities,
+        units=(*SYNTHETIC.units, new_unit),
+    )
+
+    with pytest.raises(ClockRegressionError):
+        import_dataset(extended, now=lambda: IMPORT_AT)
+    assert snapshot() == before

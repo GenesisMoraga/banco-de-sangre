@@ -6,7 +6,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime
 
-from django.db import models, transaction
+from django.db import models
 
 from blood_bank.domain.blood import expiration_date
 from blood_bank.domain.lifecycle import (
@@ -24,6 +24,7 @@ from blood_bank.models import (
     Reservation,
     ReservationOrigin,
 )
+from blood_bank.services.inventory import ensure_monotonic, inventory_transaction
 
 
 @dataclass(frozen=True)
@@ -42,15 +43,16 @@ class ImportConflictError(Exception):
 
 
 def import_dataset(dataset: Dataset, now: Callable[[], datetime]) -> ImportSummary:
-    """Create the donors, facilities and units the database lacks, all in one transaction.
+    """Create the donors, facilities and units the database lacks, in one inventory transaction.
 
     Each new unit gets its imported event and, if the file lists it as reserved, a legacy
-    reservation; both take the import instant, now() read inside the transaction. Stored rows
-    keep every later change: status, reservations, events and timestamps.
+    reservation; both take the import instant, the transaction's effective instant. Stored rows
+    keep every later change: status, reservations, events and timestamps. Donors and facilities
+    carry no instant: only new units pass the monotonic guard, so an import that creates no unit
+    never fails it.
     """
-    with transaction.atomic():
-        at = now()
-        # Also rejects an instant without a timezone, before anything is written.
+    with inventory_transaction(now) as tx:
+        at = tx.at
         hold_ends_at = reservation_expires_at(at)
         # A stored row must agree on what the system never changes after creating it.
         donors = _missing(Donor, dataset.donors, "donor_id", ("blood_group",))
@@ -64,6 +66,8 @@ def import_dataset(dataset: Dataset, now: Callable[[], datetime]) -> ImportSumma
             BloodUnit, dataset.units, "unit_id", ("blood_group", "component", "collected_on")
         )
 
+        if units:
+            ensure_monotonic(tx)
         Donor.objects.bulk_create(Donor(**asdict(donor)) for donor in donors)
         HealthcareFacility.objects.bulk_create(
             HealthcareFacility(**asdict(facility)) for facility in facilities
