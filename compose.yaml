@@ -1,0 +1,73 @@
+name: blood-bank
+
+# Local PostgreSQL credentials for db, api and dev. One shared interpolation, so a variable exported
+# in the shell cannot give the services different values. Raw values, no URL: no encoding issues.
+x-postgres-credentials: &postgres-credentials
+  POSTGRES_DB: "${POSTGRES_DB:?Missing .env - run make .env or copy .env.example to .env}"
+  POSTGRES_USER: "${POSTGRES_USER:?Missing .env - run make .env or copy .env.example to .env}"
+  POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Missing .env - run make .env or copy .env.example to .env}"
+
+services:
+  db:
+    image: postgres:17
+    environment: *postgres-credentials
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # TCP on purpose: on first start the image runs a temporary server that only listens on the
+      # Unix socket, so a socket check could report ready before TCP connections are accepted.
+      test: ["CMD-SHELL", 'pg_isready -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  api:
+    build:
+      context: .
+      target: runtime
+    env_file: .env
+    environment:
+      <<: *postgres-credentials
+      POSTGRES_HOST: db
+    # Published on localhost only: the API has no authentication and uses example secrets.
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      # Healthy once Gunicorn serves the Django app: 200, or 404 while "/" has no route. Any other
+      # status (e.g. 400 from ALLOWED_HOSTS), a timeout or a refused connection is unhealthy.
+      # make up waits for this check.
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import http.client as h; c = h.HTTPConnection("127.0.0.1", 8000, timeout=2);
+          c.request("GET", "/"); raise SystemExit(c.getresponse().status not in (200, 404))
+      interval: 2s
+      timeout: 5s
+      retries: 15
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # Tooling container used by the Makefile (tests, lint, formatting).
+  dev:
+    build:
+      context: .
+      target: dev
+    profiles: ["dev"]
+    env_file: .env
+    environment:
+      <<: *postgres-credentials
+      # Tests and tools always use the local database, never an external DATABASE_URL from .env.
+      DATABASE_URL: ""
+      POSTGRES_HOST: db
+      UV_CACHE_DIR: /tmp/uv-cache
+    volumes:
+      - .:/app
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  pgdata:

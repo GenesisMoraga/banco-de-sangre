@@ -1,0 +1,30 @@
+# Version control and CI
+.git
+.github
+
+# Python caches and local virtual environments
+**/__pycache__
+.venv
+.pytest_cache
+.ruff_cache
+
+# Local configuration and secrets
+.env
+.env.*
+
+# Editors, assistants and operating system files
+.idea
+.vscode
+.claude
+.DS_Store
+
+# Local database data and collected static files
+postgres_data
+pgdata
+staticfiles
+
+# Development-only files (tests run in the dev image with the source bind-mounted)
+src/**/tests
+Dockerfile
+compose.yaml
+Makefile
