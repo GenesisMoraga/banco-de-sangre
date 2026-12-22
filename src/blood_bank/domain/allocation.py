@@ -41,6 +41,8 @@ class CandidateUnit:
 
 class AllocationOutcome(StrEnum):
     FULFILLED = "fulfilled"
+    # Recorded only when a request allows it; select_units() still allocates all or nothing.
+    PARTIALLY_FULFILLED = "partially_fulfilled"
     REJECTED = "rejected"
 
 

@@ -8,6 +8,7 @@ import pytest
 from blood_bank.domain.lifecycle import (
     InvalidTransitionError,
     ReservationStatus,
+    TransitionReason,
     UnitStatus,
     effective_reservation_status,
     effective_unit_status,
@@ -46,6 +47,19 @@ REJECTED = [
 
 def test_the_table_covers_the_four_statuses():
     assert {status.value for status in UnitStatus} == set(STATUSES) == set(TRANSITIONS)
+
+
+def test_r2_transition_reasons_are_the_approved_ones():
+    """The reasons recorded in the unit event log (plan section 3)."""
+    assert {reason.value for reason in TransitionReason} == {
+        "donation_registered",
+        "imported",
+        "reserved",
+        "reservation_expired",
+        "transfused",
+        "expired",
+        "manual_discard",
+    }
 
 
 @pytest.mark.parametrize(("current", "target"), ALLOWED)

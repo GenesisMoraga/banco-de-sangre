@@ -33,6 +33,18 @@ ALLOWED_TRANSITIONS: Final = {
 }
 
 
+class TransitionReason(StrEnum):
+    """Why a unit changed status, as recorded in its event log."""
+
+    DONATION_REGISTERED = "donation_registered"
+    IMPORTED = "imported"
+    RESERVED = "reserved"
+    RESERVATION_EXPIRED = "reservation_expired"
+    TRANSFUSED = "transfused"
+    EXPIRED = "expired"
+    MANUAL_DISCARD = "manual_discard"
+
+
 class InvalidTransitionError(Exception):
     """R2 does not allow the requested status change."""
 
