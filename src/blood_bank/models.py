@@ -93,6 +93,9 @@ class InsertOnlyModel(models.Model):
 
     class Meta:
         abstract = True
+        # Reverse relations write through the base manager (other.events.add(event) updates the
+        # foreign key in bulk): it must be the protected one. It filters no rows.
+        base_manager_name = "objects"
 
     def save(self, **kwargs):
         # _state.adding, not the primary key, tells a new instance from a stored row. A new
@@ -184,7 +187,7 @@ class BloodRequest(InsertOnlyModel):
     available_compatible_units = models.IntegerField()
     reserved_quantity = models.IntegerField()
 
-    class Meta:
+    class Meta(InsertOnlyModel.Meta):
         constraints = [
             enum_check("recipient_blood_group", BloodGroup),
             enum_check("component", Component),
@@ -326,7 +329,7 @@ class BloodUnitEvent(InsertOnlyModel):
 
     objects = BloodUnitEventQuerySet.as_manager()
 
-    class Meta:
+    class Meta(InsertOnlyModel.Meta):
         ordering = EVENT_ORDER
         constraints = [
             enum_check("from_status", UnitStatus),

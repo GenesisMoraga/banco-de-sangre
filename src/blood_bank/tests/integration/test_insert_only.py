@@ -8,7 +8,14 @@ import pytest
 from django.db import IntegrityError, transaction
 
 from blood_bank.models import BloodRequest, BloodUnitEvent, InsertOnlyError
-from blood_bank.tests.builders import AT, create_event, create_request, create_unit
+from blood_bank.tests.builders import (
+    AT,
+    create_event,
+    create_facility,
+    create_request,
+    create_reservation,
+    create_unit,
+)
 
 pytestmark = pytest.mark.django_db
 
@@ -124,3 +131,102 @@ def test_related_managers_are_protected_too():
         request.facility.requests.all().delete()
     assert BloodUnitEvent.objects.get(pk=event.pk).note == ""
     assert BloodRequest.objects.filter(pk=request.pk).exists()
+
+
+def linked_rows():
+    """A request and an event linked to every row that has a reverse relation to them."""
+    reservation = create_reservation()
+    event = create_event(
+        unit=reservation.unit,
+        from_status="available",
+        to_status="reserved",
+        reason="reserved",
+        reservation=reservation,
+        request=reservation.request,
+    )
+    return reservation.request, event
+
+
+def stored_links(row) -> dict:
+    """The foreign keys of a row as PostgreSQL has them."""
+    fields = [field.attname for field in row._meta.concrete_fields if field.is_relation]
+    return type(row).objects.filter(pk=row.pk).values(*fields).get()
+
+
+# (row, owner of the reverse relation, relation): every reverse relation to an insert-only model.
+RELATIONS = {
+    "facility.requests": (lambda request, event: (request, create_facility(), "requests")),
+    "unit.events": (lambda request, event: (event, create_unit(), "events")),
+    "reservation.events": (lambda request, event: (event, create_reservation(), "events")),
+    "request.events": (lambda request, event: (event, create_request(), "events")),
+}
+
+
+@pytest.mark.parametrize("relation", RELATIONS)
+def test_a_reverse_relation_cannot_move_a_stored_row(relation):
+    """H1: add() updated the foreign key in bulk through the model's base manager."""
+    row, owner, name = RELATIONS[relation](*linked_rows())
+    before = stored_links(row)
+    with pytest.raises(InsertOnlyError):
+        getattr(owner, name).add(row)
+    # Raised before any SQL: the transaction stays usable without a savepoint.
+    assert stored_links(row) == before
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        lambda manager, row: manager.set([row]),
+        lambda manager, row: manager.set([row], bulk=False),
+        lambda manager, row: manager.add(row, bulk=False),
+    ],
+    ids=["set", "set without bulk", "add without bulk"],
+)
+@pytest.mark.parametrize("relation", RELATIONS)
+def test_no_reverse_relation_write_moves_a_stored_row(relation, operation):
+    row, owner, name = RELATIONS[relation](*linked_rows())
+    before = stored_links(row)
+    # Django runs some of these inside atomic(savepoint=False), which marks the enclosing
+    # transaction for rollback on any error: the savepoint keeps the test transaction usable.
+    with pytest.raises(InsertOnlyError), transaction.atomic():
+        operation(getattr(owner, name), row)
+    assert stored_links(row) == before
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        lambda manager, row: manager.remove(row),
+        lambda manager, row: manager.clear(),
+        lambda manager, row: manager.set([]),
+    ],
+    ids=["remove", "clear", "set to empty"],
+)
+@pytest.mark.parametrize("owner", ["reservation", "request"])
+def test_an_optional_reverse_relation_cannot_unlink_a_stored_event(owner, operation):
+    request, event = linked_rows()
+    before = stored_links(event)
+    with pytest.raises(InsertOnlyError), transaction.atomic():
+        operation(getattr(event, owner).events, event)
+    assert stored_links(event) == before
+
+
+def test_insert_only_rows_are_still_created_and_read_through_relations():
+    request, event = linked_rows()
+    reservation = event.reservation
+    later = reservation.events.create(
+        unit=reservation.unit,
+        from_status="reserved",
+        to_status="transfused",
+        reason="transfused",
+        occurred_at=AT,
+    )
+    event.refresh_from_db()
+
+    assert BloodUnitEvent.objects.select_related("request").get(pk=event.pk).request == request
+    assert list(request.events.all()) == [event]
+    assert list(reservation.events.all()) == [event, later]
+    assert type(reservation).objects.get(pk=reservation.pk).request == request
+    prefetched = type(reservation).objects.prefetch_related("events").get(pk=reservation.pk)
+    assert list(prefetched.events.all()) == [event, later]
+    assert list(request.facility.requests.all()) == [request]
