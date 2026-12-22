@@ -9,7 +9,8 @@ from django.db import IntegrityError, transaction
 
 from blood_bank.models import BloodUnit, BloodUnitEvent, Reservation
 
-OPENING_REASONS: Final = {"reserved", "imported"}
+# The event that opens a reservation, by its origin.
+OPENING_REASON: Final = {"request": "reserved", "legacy_import": "imported"}
 CLOSING_REASONS: Final = {
     "transfused": {"transfused"},
     "expired": {"reservation_expired"},
@@ -35,7 +36,12 @@ def assert_invariants() -> None:
     For states the services produce: call it after service, concurrency and dataset tests, not
     after tests that build partial or invalid states on purpose.
     """
-    violations = [*_unit_violations(), *_reservation_violations(), *_event_order_violations()]
+    violations = [
+        *_unit_violations(),
+        *_reservation_violations(),
+        *_history_violations(),
+        *_event_order_violations(),
+    ]
     assert not violations, "Invariant violations:\n" + "\n".join(violations)
 
 
@@ -58,12 +64,22 @@ def _reservation_violations() -> Iterator[str]:
     for event in BloodUnitEvent.objects.filter(reservation__isnull=False):
         events[event.reservation_id].append(event)
     for reservation in Reservation.objects.all():
-        own = [event for event in events[reservation.pk] if event.unit_id == reservation.unit_id]
-        opening = [event for event in own if event.reason in OPENING_REASONS]
-        if not opening:
-            yield f"reservation {reservation.pk} has no reserved or imported event"
-        elif all(event.occurred_at != reservation.created_at for event in opening):
-            yield f"reservation {reservation.pk} is not opened at its creation instant"
+        own = []
+        for event in events[reservation.pk]:
+            if event.unit_id != reservation.unit_id:
+                yield (
+                    f"event {event.pk} of reservation {reservation.pk} is about unit "
+                    f"{event.unit_id}, not {reservation.unit_id}"
+                )
+                continue
+            # The request is optional on an event, but when present it is the reservation's.
+            if event.request_id is not None and event.request_id != reservation.request_id:
+                yield (
+                    f"event {event.pk} of reservation {reservation.pk} refers to request "
+                    f"{event.request_id}, not {reservation.request_id}"
+                )
+            own.append(event)
+        yield from _opening_violations(reservation, own)
         if reservation.status == "active":
             continue
         closing = [event for event in own if event.reason in CLOSING_REASONS[reservation.status]]
@@ -71,6 +87,37 @@ def _reservation_violations() -> Iterator[str]:
             yield f"reservation {reservation.pk} is {reservation.status} without its closing event"
         elif all(event.occurred_at != reservation.finished_at for event in closing):
             yield f"reservation {reservation.pk} is not closed at its finish instant"
+
+
+def _opening_violations(reservation: Reservation, events: list) -> Iterator[str]:
+    expected = OPENING_REASON[reservation.origin]
+    for event in events:
+        if event.reason in OPENING_REASON.values() and event.reason != expected:
+            yield (
+                f"reservation {reservation.pk} of origin {reservation.origin} is opened by "
+                f"event {event.pk} ({event.reason})"
+            )
+    opening = [event for event in events if event.reason == expected]
+    if not opening:
+        yield f"reservation {reservation.pk} has no {expected} event"
+    elif all(event.occurred_at != reservation.created_at for event in opening):
+        yield f"reservation {reservation.pk} is not opened at its creation instant"
+
+
+def _history_violations() -> Iterator[str]:
+    """In the canonical order, each event starts where the previous one left its unit."""
+    previous = {}
+    for event in BloodUnitEvent.objects.chronological():
+        before = previous.get(event.unit_id)
+        expected = None if before is None else before.to_status
+        if event.from_status != expected:
+            where = (
+                "it is the first event"
+                if before is None
+                else f"the previous event leads to {before.to_status}"
+            )
+            yield f"{event.unit_id}: event {event.pk} starts from {event.from_status}, but {where}"
+        previous[event.unit_id] = event
 
 
 def _event_order_violations() -> Iterator[str]:

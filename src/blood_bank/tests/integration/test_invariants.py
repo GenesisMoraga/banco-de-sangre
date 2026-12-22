@@ -1,6 +1,7 @@
 """assert_invariants(): the cross-table invariants of plan section 3, and #47.
 
-The states are inserted directly; each invalid one breaks a single invariant on purpose.
+The states are inserted directly; each invalid one breaks a single invariant on purpose, unless
+one break implies another.
 """
 
 from datetime import UTC, datetime
@@ -22,6 +23,7 @@ pytestmark = pytest.mark.django_db
 T1 = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
 T2 = datetime(2026, 12, 16, 13, 0, tzinfo=UTC)
 HOLD_END = datetime(2026, 12, 17, 12, 0, tzinfo=UTC)
+AFTER_HOLD = datetime(2026, 12, 17, 13, 0, tzinfo=UTC)
 
 
 def donated(status="available"):
@@ -48,7 +50,7 @@ def reserve(unit, at=T1, **fields):
 
 
 def close(reservation, to_status, reason, at=T2):
-    create_event(
+    return create_event(
         unit=reservation.unit,
         from_status="reserved",
         to_status=to_status,
@@ -66,8 +68,9 @@ def test_a_coherent_inventory_passes():
     transfused = reserve(donated("transfused"), status="transfused", finished_at=T2)
     close(transfused, "transfused", "transfused")
 
-    released = reserve(donated(), status="expired", finished_at=T2)
-    close(released, "available", "reservation_expired")
+    # A reservation expires once its hold is over (R1 in the review: no earlier).
+    released = reserve(donated(), status="expired", finished_at=HOLD_END)
+    close(released, "available", "reservation_expired", at=HOLD_END)
 
     discarded = reserve(donated("discarded"), status="unit_discarded", finished_at=T2)
     close(discarded, "discarded", "expired")
@@ -133,9 +136,7 @@ def test_every_reservation_has_its_opening_event():
     create_event(
         unit=unit, from_status="available", to_status="reserved", reason="reserved", occurred_at=T1
     )
-    with pytest.raises(
-        AssertionError, match=f"reservation {reservation.pk} has no reserved or imported event"
-    ):
+    with pytest.raises(AssertionError, match=f"reservation {reservation.pk} has no reserved event"):
         assert_invariants()
 
 
@@ -183,11 +184,162 @@ def test_the_closing_event_happens_when_the_reservation_finishes():
 
 
 def test_event_instants_never_decrease_in_write_order():
-    """Walked by id: sorted by instant, the later-written earlier event would hide the problem."""
+    """Walked by id: sorted by instant, the later-written earlier event would hide the problem.
+
+    In the canonical order the history then also loses its continuity.
+    """
     unit = create_unit(status="available")
     create_event(unit=unit, occurred_at=T2)
     create_event(
         unit=unit, from_status="available", to_status="reserved", reason="reserved", occurred_at=T1
     )
     with pytest.raises(AssertionError, match=f"{unit.unit_id}: event .* goes back in time"):
+        assert_invariants()
+
+
+def test_an_event_of_another_unit_cannot_belong_to_a_reservation():
+    """H2: it used to be dropped before the check, next to a valid opening event."""
+    reservation = reserve(donated("reserved"))
+    other = donated("discarded")
+    stray = create_event(
+        unit=other,
+        from_status="available",
+        to_status="discarded",
+        reason="manual_discard",
+        reservation=reservation,
+        occurred_at=T2,
+    )
+    message = (
+        f"event {stray.pk} of reservation {reservation.pk} is about unit {other.unit_id}, "
+        f"not {reservation.unit_id}"
+    )
+    with pytest.raises(AssertionError, match=message):
+        assert_invariants()
+
+
+def test_an_event_cannot_refer_to_another_request_than_its_reservation():
+    unit = donated("reserved")
+    reservation = create_reservation(unit=unit, created_at=T1, expires_at=HOLD_END)
+    other = create_request(
+        outcome="rejected",
+        rejection_reason="no_compatible_units",
+        available_compatible_units=0,
+        reserved_quantity=0,
+    )
+    opening = create_event(
+        unit=unit,
+        from_status="available",
+        to_status="reserved",
+        reason="reserved",
+        reservation=reservation,
+        request=other,
+        occurred_at=T1,
+    )
+    message = (
+        f"event {opening.pk} of reservation {reservation.pk} refers to request "
+        f"{other.request_id}, not {reservation.request_id}"
+    )
+    with pytest.raises(AssertionError, match=message):
+        assert_invariants()
+
+
+def test_a_reservation_for_a_request_is_not_opened_by_an_import():
+    unit = create_unit(status="reserved")
+    reservation = create_reservation(unit=unit)
+    event = create_event(
+        unit=unit, to_status="reserved", reason="imported", reservation=reservation
+    )
+    message = (
+        rf"reservation {reservation.pk} of origin request is opened by event {event.pk} "
+        r"\(imported\)"
+    )
+    with pytest.raises(AssertionError, match=message):
+        assert_invariants()
+
+
+def test_a_legacy_reservation_is_not_opened_by_a_request():
+    unit = donated("reserved")
+    reservation = create_reservation(
+        unit=unit, origin="legacy_import", request=None, created_at=T1, expires_at=HOLD_END
+    )
+    event = create_event(
+        unit=unit,
+        from_status="available",
+        to_status="reserved",
+        reason="reserved",
+        reservation=reservation,
+        occurred_at=T1,
+    )
+    message = (
+        rf"reservation {reservation.pk} of origin legacy_import is opened by event {event.pk} "
+        r"\(reserved\)"
+    )
+    with pytest.raises(AssertionError, match=message):
+        assert_invariants()
+
+
+def consecutive_reservations(*, closed_first: bool):
+    """Reservation A expires and B is made at the same instant; A is closed first or not."""
+    unit = donated("transfused")
+    first = reserve(unit, status="expired", finished_at=HOLD_END)
+    second = create_reservation(
+        unit=unit,
+        status="transfused",
+        created_at=HOLD_END,
+        expires_at=datetime(2026, 12, 18, 12, 0, tzinfo=UTC),
+        finished_at=AFTER_HOLD,
+    )
+
+    def open_second():
+        return create_event(
+            unit=unit,
+            from_status="available",
+            to_status="reserved",
+            reason="reserved",
+            reservation=second,
+            request=second.request,
+            occurred_at=HOLD_END,
+        )
+
+    opened = None if closed_first else open_second()
+    close(first, "available", "reservation_expired", at=HOLD_END)
+    opened = opened or open_second()
+    close(second, "transfused", "transfused", at=AFTER_HOLD)
+    return unit, opened
+
+
+def test_simultaneous_events_in_the_right_order_pass():
+    consecutive_reservations(closed_first=True)
+    assert_invariants()
+
+
+def test_h3_each_event_starts_where_the_previous_one_left_the_unit():
+    """Codex's counterexample: B is opened before A is closed, at the same instant."""
+    unit, opened = consecutive_reservations(closed_first=False)
+    message = (
+        f"{unit.unit_id}: event {opened.pk} starts from available, "
+        "but the previous event leads to reserved"
+    )
+    with pytest.raises(AssertionError, match=message):
+        assert_invariants()
+
+
+def test_h3_the_first_event_of_a_unit_has_no_previous_status():
+    unit = create_unit(status="discarded")
+    event = create_event(
+        unit=unit, from_status="available", to_status="discarded", reason="manual_discard"
+    )
+    message = f"{unit.unit_id}: event {event.pk} starts from available, but it is the first event"
+    with pytest.raises(AssertionError, match=message):
+        assert_invariants()
+
+
+def test_h3_only_the_first_event_has_no_previous_status():
+    unit = donated()
+    again = create_event(unit=unit, to_status="available", reason="imported", occurred_at=T1)
+    message = (
+        f"{unit.unit_id}: event {again.pk} starts from None, "
+        "but the previous event leads to available"
+    )
+    with pytest.raises(AssertionError, match=message):
         assert_invariants()
