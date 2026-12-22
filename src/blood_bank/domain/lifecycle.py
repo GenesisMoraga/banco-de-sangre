@@ -60,6 +60,14 @@ def ensure_transition(current: UnitStatus, target: UnitStatus) -> None:
         raise InvalidTransitionError(current, target)
 
 
+# R2: the status an active reservation closes with when its unit leaves reserved.
+RESERVATION_CLOSING_STATUS: Final = {
+    UnitStatus.TRANSFUSED: ReservationStatus.TRANSFUSED,
+    UnitStatus.AVAILABLE: ReservationStatus.EXPIRED,
+    UnitStatus.DISCARDED: ReservationStatus.UNIT_DISCARDED,
+}
+
+
 # R2: a reservation not used within 24 hours of elapsed time returns the unit to available.
 RESERVATION_HOLD: Final = timedelta(hours=24)
 

@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from blood_bank.domain.lifecycle import (
+    RESERVATION_CLOSING_STATUS,
     InvalidTransitionError,
     ReservationStatus,
     TransitionReason,
@@ -277,3 +278,14 @@ def test_effective_reservation_status_rejects_naive_instants(unit_expires_on, ex
         effective_reservation_status(
             ReservationStatus.ACTIVE, unit_expires_on, expires_at, at=at, today=date(2026, 12, 17)
         )
+
+
+def test_r2_a_reservation_closes_with_the_status_its_unit_leaves_reserved_for():
+    """Transfused when used, expired when the unit returns to available, unit_discarded when the
+    unit is discarded: one closing status for each status a reserved unit can change to."""
+    closing = RESERVATION_CLOSING_STATUS.items()
+    assert {unit.value: reservation.value for unit, reservation in closing} == {
+        "transfused": "transfused",
+        "available": "expired",
+        "discarded": "unit_discarded",
+    }
