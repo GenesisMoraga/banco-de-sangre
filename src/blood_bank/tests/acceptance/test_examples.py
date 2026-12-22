@@ -100,6 +100,19 @@ def test_reads_ca7_donors_as_not_deferred_donors_of_the_group_in_alert():
     )
 
 
+def test_reads_each_ca4_expected_expiry_from_its_own_field(tmp_path):
+    """The original file gives both components the same expected expiry, which hides a swap."""
+    raw = json.loads(EXAMPLES_PATH.read_text(encoding="utf-8"))
+    raw["CA4"]["plaquetas_esperado_vence"] = "2026-12-18"
+    modified = tmp_path / "ejemplos_aceptacion.json"
+    modified.write_text(json.dumps(raw), encoding="utf-8")
+
+    ca4 = load_acceptance_examples(modified).ca4
+
+    assert ca4.expected_red_cells_expires_on == date(2026, 12, 17)
+    assert ca4.expected_platelets_expires_on == date(2026, 12, 18)
+
+
 @pytest.mark.parametrize(
     ("pick_unit", "field", "value"),
     [
