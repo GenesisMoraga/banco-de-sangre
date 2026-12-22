@@ -17,8 +17,10 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
-# parents[4] is the repository root: src/blood_bank/tests/acceptance/examples.py.
-EXAMPLES_PATH = Path(__file__).resolve().parents[4] / "02_banco_sangre" / "ejemplos_aceptacion.json"
+from config.paths import ORIGINAL_DATASET_DIR
+
+# Always the original examples, whatever DATASET_DIR says: they are the expected results.
+EXAMPLES_PATH = ORIGINAL_DATASET_DIR / "ejemplos_aceptacion.json"
 
 _RED_CELLS = "globulos_rojos"
 _AVAILABLE = "disponible"

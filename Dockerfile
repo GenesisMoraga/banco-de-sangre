@@ -27,6 +27,8 @@ RUN useradd --system --no-create-home app
 COPY --from=builder /opt/venv /opt/venv
 # Application source only; .dockerignore also keeps the tests out of the build context.
 COPY src/ src/
+# The original challenge files: bootstrap imports them unless DATASET_DIR says otherwise.
+COPY 02_banco_sangre/ 02_banco_sangre/
 USER app
 EXPOSE 8000
 # --chdir src puts the source directory on the import path, as running src/manage.py does.

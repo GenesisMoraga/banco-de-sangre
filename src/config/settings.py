@@ -1,9 +1,12 @@
 """Django settings. All environment-specific values come from environment variables."""
 
 import os
+from pathlib import Path
 
 import dj_database_url
 from django.core.exceptions import ImproperlyConfigured
+
+from config.paths import ORIGINAL_DATASET_DIR
 
 
 def required_env(name: str) -> str:
@@ -69,6 +72,10 @@ WSGI_APPLICATION = "config.wsgi.application"
 # PostgreSQL only: there is deliberately no SQLite fallback.
 DATABASES = {"default": database_config()}
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+
+# The files bootstrap imports: the original challenge files unless DATASET_DIR names another
+# directory with the same files and formats.
+DATASET_DIR = Path(os.environ.get("DATASET_DIR") or ORIGINAL_DATASET_DIR)
 
 LANGUAGE_CODE = "en-us"
 USE_I18N = False
