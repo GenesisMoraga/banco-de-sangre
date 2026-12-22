@@ -15,7 +15,7 @@ raise expiry and low-stock alerts, and list eligible donors to call.
   Never add clinical rules the statement does not define; record ambiguities as explicit,
   documented assumptions.
 - `02_banco_sangre/` is read-only: never edit, rename, reformat or regenerate its files.
-  Its Spanish field names and values are mapped only in `blood_bank/integrations/`.
+  Its Spanish field names and values are mapped only in `src/blood_bank/integrations/`.
 - Out of scope: user interface, authentication, platelet and plasma compatibility.
 
 ## Engineering principles
@@ -27,7 +27,14 @@ raise expiry and low-stock alerts, and list eligible donors to call.
 
 ## Architecture
 
-Modular Django monolith with a single app, `blood_bank`:
+Layout: all Python code, production and tests, lives under `src/` (a source directory, not a
+package): `src/config/` (settings, URLs, WSGI), `src/manage.py` and the app. The repository root
+keeps infrastructure, dependencies, tooling, docs, agent instructions and the dataset. Run Django
+commands from the root as `python src/manage.py <command>`. Imports are absolute (`blood_bank`,
+`config`): never `src.blood_bank`, never `sys.path` changes in code; pytest (`pythonpath`), Ruff
+(`src`) and Gunicorn (`--chdir src`) put `src/` on the import path.
+
+Modular Django monolith with a single app, `src/blood_bank/`:
 - `domain/`: pure Python business rules (R1-R8). No imports from Django, HTTP or persistence;
   never reads the clock (dates and instants are arguments).
 - `services/`: use cases; they own transactions, the inventory lock and orchestration.
@@ -105,13 +112,17 @@ authorization.
 ## Testing
 
 - TDD per behavior: RED, GREEN, REFACTOR. Write the test first and confirm it fails for the
-  expected reason (an assertion or a stub's `NotImplementedError`, not an import, syntax or
-  infrastructure error).
+  expected reason: a new interface's stub `NotImplementedError`, then assertions on business
+  behavior; never import, syntax, fixture, configuration or infrastructure errors.
 - Expected values come from the statement, `02_banco_sangre/ejemplos_aceptacion.json` or
   independent reasoning, never from the production code under test.
 - Never hardcode dataset-specific identifiers, dates, quantities or expected outcomes in
   production logic to satisfy acceptance tests. Production behavior must generalize to valid
   inputs beyond the provided dataset.
+- Tests live in the app's `src/blood_bank/tests/` package (never a `tests.py` module), grouped as
+  `unit/` (pure domain), `integration/` (PostgreSQL: models, services, integrations, concurrency,
+  API) and `acceptance/` (CA1-CA7, dataset), with shared fixtures in `conftest.py`. Create each
+  one only when it has content.
 - Tests are deterministic and isolated. Integration and concurrency tests use real PostgreSQL.
   Synchronize threads with events and lock-wait detection, never arbitrary sleeps; every wait has
   a timeout. Check database invariants after service, concurrency and dataset tests.
@@ -129,12 +140,13 @@ authorization.
 ## Commands
 
 <!-- Keep in sync with the Makefile. -->
-- `make up` / `make down`: start or stop the local stack.
-- `make test`: full pytest suite on PostgreSQL; `make test ARGS="tests/domain -q"` for a subset.
-- `make lint`: Ruff lint and format check, `uv lock --check`, `makemigrations --check --dry-run`.
+- `make help`: list the available targets (also the default goal).
+- `make up` / `make down`: start (waits until the API answers HTTP) or stop; `down` keeps data.
+- `make test`: full pytest suite on PostgreSQL; `ARGS` passes extra pytest arguments, e.g.
+  `make test ARGS="src/blood_bank/tests/integration -q"`.
+- `make lint`: Ruff lint and format check, `uv lock --check`, Django system checks and
+  `makemigrations blood_bank --check --dry-run`.
 - `make fmt`: apply Ruff formatting and safe fixes.
-- `make defense-demo`: isolated scenario of 30 O- units requested with 12 available.
-- `make reset-demo`: destructive; requires explicit authorization.
 
 ## Definition of done
 

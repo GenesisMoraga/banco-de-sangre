@@ -2,7 +2,49 @@
 
 Servicio back-end para el inventario de un banco de sangre ficticio: registra donaciones, reserva la unidad compatible para cada solicitud, descarta unidades vencidas, genera alertas y lista donantes elegibles para convocar.
 
-> Proyecto en desarrollo. Las secciones de arquitectura, ejecución y pruebas se agregarán a medida que se implementen.
+> Proyecto en desarrollo. Las secciones de arquitectura y pruebas se agregarán a medida que se implementen.
+
+## Estructura del repositorio
+
+```text
+src/                  código Python de producción y de pruebas (directorio fuente, no es un paquete)
+  config/             configuración de Django: settings, urls y wsgi
+  blood_bank/         única aplicación Django del monolito modular
+    tests/            pruebas de la aplicación
+  manage.py
+02_banco_sangre/      dataset original del desafío, sin modificaciones
+Dockerfile, compose.yaml, Makefile, pyproject.toml, uv.lock, .github/
+                      infraestructura, dependencias, herramientas y CI
+```
+
+Los imports son absolutos desde `blood_bank` y `config`, nunca desde `src`. Los comandos de Django se ejecutan desde la raíz del repositorio como `python src/manage.py <comando>`; sin Python local, por ejemplo: `docker compose run --rm dev python src/manage.py check`.
+
+## Ejecución local
+
+Requisitos: Docker con Compose v2 y GNU Make. No es necesario instalar Python ni uv en el equipo: las herramientas se ejecutan dentro de contenedores.
+
+```bash
+make up      # construye y levanta PostgreSQL 17 y la API en http://localhost:8000; espera a que la API responda
+make test    # ejecuta pytest contra PostgreSQL; subconjunto: make test ARGS="src/blood_bank/tests/integration -q"
+make lint    # Ruff (lint y formato), uv lock --check, checks de Django y migraciones pendientes
+make fmt     # aplica el formato y las correcciones seguras de Ruff
+make down    # detiene los servicios; conserva el volumen de la base de datos
+make help    # lista los comandos disponibles
+```
+
+`make up`, `make test`, `make lint` y `make fmt` crean `.env` a partir de [`.env.example`](.env.example) si no existe. El archivo `.env` no se versiona.
+
+| Variable | Uso |
+|---|---|
+| `DJANGO_SECRET_KEY` | Clave de Django, obligatoria. El valor de ejemplo sirve solo para desarrollo local. |
+| `DJANGO_DEBUG` | `true` o `false`; por defecto `false`. |
+| `DJANGO_ALLOWED_HOSTS` | Hosts permitidos, separados por comas. |
+| `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` | Credenciales de PostgreSQL. Compose las entrega desde una misma fuente a la base, a la API y al contenedor de herramientas (más `POSTGRES_HOST=db`). Se pasan como variables separadas, sin codificación URL. |
+| `DATABASE_URL` | Opcional y solo para la API. URL completa de PostgreSQL (por ejemplo, Neon); tiene prioridad sobre las variables `POSTGRES_*`. Los caracteres reservados deben ir codificados (`%XX`). `make test` y las herramientas la ignoran y usan siempre el PostgreSQL local. |
+
+La aplicación solo funciona con PostgreSQL: sin la configuración de la base no arranca, rechaza URLs de otros motores y no existe un respaldo en SQLite. Por ahora la API no expone endpoints. El puerto 8000 se publica solo en `127.0.0.1`, porque la API no tiene autenticación.
+
+La integración continua (GitHub Actions) ejecuta `make lint`, `make test` y `make up` (construye la imagen de la aplicación y espera a que responda HTTP) en cada push a `main` y en cada pull request.
 
 ## Dataset del desafío
 
