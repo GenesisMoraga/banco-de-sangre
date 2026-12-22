@@ -17,6 +17,7 @@ from blood_bank.domain.lifecycle import ReservationStatus, TransitionReason, Uni
 ID_LENGTH: Final = 32
 # DEIS and N231 codes are identifiers, not quantities: text keeps any leading zeros.
 CODE_LENGTH: Final = 10
+NAME_LENGTH: Final = 255
 # The canonical order of the unit event log (plan 1.4): history, latest event, invariant checks
 # and API. Writes are serialized by the inventory lock, so id order is also write order.
 EVENT_ORDER: Final = ("occurred_at", "id")
@@ -124,7 +125,7 @@ class Donor(models.Model):
 
 class HealthcareFacility(models.Model):
     deis_code = models.CharField(primary_key=True, max_length=CODE_LENGTH)
-    name = models.CharField(max_length=255)
+    name = models.CharField(max_length=NAME_LENGTH)
     region_code = models.CharField(max_length=CODE_LENGTH)
     commune_code = models.CharField(max_length=CODE_LENGTH)
     health_service_code = models.CharField(max_length=CODE_LENGTH)

@@ -1,0 +1,232 @@
+"""Readers of the original dataset files: they validate every record and translate it to internal
+types. Nothing is written here, and an invalid record stops the reading with a DatasetError.
+"""
+
+import csv
+import io
+import re
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import suppress
+from dataclasses import dataclass
+from datetime import date
+from pathlib import Path
+from typing import Final
+
+from blood_bank.domain.blood import BloodGroup, Component
+from blood_bank.domain.lifecycle import UnitStatus
+from blood_bank.integrations.mappings import BLOOD_GROUPS, COMPONENTS, UNIT_STATUSES, YES_NO
+from blood_bank.models import CODE_LENGTH, ID_LENGTH, NAME_LENGTH
+
+UNITS_FILE: Final = "unidades.csv"
+DONORS_FILE: Final = "donantes.csv"
+FACILITIES_FILE: Final = "establecimientos.csv"
+
+_UNIT_COLUMNS: Final = ("unidad_id", "grupo", "componente", "fecha_extraccion", "estado")
+_DONOR_COLUMNS: Final = ("donante_id", "grupo", "fecha_ultima_donacion", "diferido")
+_FACILITY_COLUMNS: Final = (
+    "codigo_deis",
+    "nombre",
+    "region_codigo",
+    "comuna_codigo",
+    "servicio_salud_codigo",
+)
+_CODE_LIST_COLUMNS: Final = ("Código", "Valor")
+# The files' date format (LEEME.txt): date.fromisoformat alone also accepts other ISO forms.
+_DATE: Final = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+
+class DatasetError(Exception):
+    """An original file cannot be read or holds an invalid record."""
+
+    def __init__(
+        self, file: str, problem: str, *, line: int | None = None, field: str | None = None
+    ) -> None:
+        location = [file]
+        if line is not None:
+            location.append(f"line {line}")
+        if field is not None:
+            location.append(f"field {field}")
+        super().__init__(f"{', '.join(location)}: {problem}")
+        self.file = file
+        self.line = line
+        self.field = field
+
+
+@dataclass(frozen=True)
+class DonorRecord:
+    donor_id: str
+    blood_group: BloodGroup
+    last_donation_on: date
+    deferred: bool
+
+
+@dataclass(frozen=True)
+class FacilityRecord:
+    deis_code: str
+    name: str
+    region_code: str
+    commune_code: str
+    health_service_code: str
+
+
+@dataclass(frozen=True)
+class UnitRecord:
+    """A unit as the inventory lists it; its expiry is the domain's to compute (R1)."""
+
+    unit_id: str
+    blood_group: BloodGroup
+    component: Component
+    collected_on: date
+    status: UnitStatus
+
+
+@dataclass(frozen=True)
+class Dataset:
+    donors: tuple[DonorRecord, ...]
+    facilities: tuple[FacilityRecord, ...]
+    units: tuple[UnitRecord, ...]
+
+
+@dataclass(frozen=True)
+class _Row:
+    """One record of a file, with the line it ends on; its values are still the file's text."""
+
+    file: str
+    line: int
+    values: dict[str, str]
+
+    def error(self, field: str, problem: str) -> DatasetError:
+        return DatasetError(self.file, problem, line=self.line, field=field)
+
+    def text(self, field: str, max_length: int | None = None) -> str:
+        # Taken as written, never as a number: identifiers and codes keep their leading zeros.
+        value = self.values[field]
+        if not value.strip():
+            raise self.error(field, f"empty value {value!r}")
+        if "\x00" in value:
+            raise self.error(field, f"value {value!r} contains a NUL character")
+        if max_length is not None and len(value) > max_length:
+            raise self.error(field, f"value {value!r} is longer than {max_length} characters")
+        return value
+
+    def date(self, field: str) -> date:
+        value = self.values[field]
+        if _DATE.fullmatch(value):
+            with suppress(ValueError):
+                return date.fromisoformat(value)
+        raise self.error(field, f"invalid date {value!r}, expected YYYY-MM-DD")
+
+    def choice[T](self, field: str, mapping: Mapping[str, T]) -> T:
+        value = self.values[field]
+        if value not in mapping:
+            expected = ", ".join(mapping)
+            raise self.error(field, f"unknown value {value!r}, expected one of {expected}")
+        return mapping[value]
+
+
+def read_dataset(directory: Path) -> Dataset:
+    """Read and validate the donor, facility and unit files of directory."""
+    return Dataset(
+        donors=_read(directory / DONORS_FILE, _DONOR_COLUMNS, "donante_id", _donor),
+        facilities=_read(directory / FACILITIES_FILE, _FACILITY_COLUMNS, "codigo_deis", _facility),
+        units=_read(directory / UNITS_FILE, _UNIT_COLUMNS, "unidad_id", _unit),
+    )
+
+
+def read_code_list(path: Path) -> dict[str, str]:
+    """An official N231 list (UTF-8 with BOM, ';', columns Código;Valor): its values by code."""
+    entries = _read(path, _CODE_LIST_COLUMNS, "Código", _code_entry, delimiter=";")
+    return dict(entries)
+
+
+def _donor(row: _Row) -> DonorRecord:
+    return DonorRecord(
+        donor_id=row.text("donante_id", ID_LENGTH),
+        blood_group=row.choice("grupo", BLOOD_GROUPS),
+        last_donation_on=row.date("fecha_ultima_donacion"),
+        deferred=row.choice("diferido", YES_NO),
+    )
+
+
+def _facility(row: _Row) -> FacilityRecord:
+    return FacilityRecord(
+        deis_code=row.text("codigo_deis", CODE_LENGTH),
+        name=row.text("nombre", NAME_LENGTH),
+        region_code=row.text("region_codigo", CODE_LENGTH),
+        commune_code=row.text("comuna_codigo", CODE_LENGTH),
+        health_service_code=row.text("servicio_salud_codigo", CODE_LENGTH),
+    )
+
+
+def _unit(row: _Row) -> UnitRecord:
+    return UnitRecord(
+        unit_id=row.text("unidad_id", ID_LENGTH),
+        blood_group=row.choice("grupo", BLOOD_GROUPS),
+        component=row.choice("componente", COMPONENTS),
+        collected_on=row.date("fecha_extraccion"),
+        status=row.choice("estado", UNIT_STATUSES),
+    )
+
+
+def _code_entry(row: _Row) -> tuple[str, str]:
+    return row.text("Código", CODE_LENGTH), row.text("Valor")
+
+
+def _read[R](
+    path: Path,
+    columns: tuple[str, ...],
+    key: str,
+    build: Callable[[_Row], R],
+    *,
+    delimiter: str = ",",
+) -> tuple[R, ...]:
+    """Every record of a file, validated and built; the key column must not repeat."""
+    records = []
+    lines_by_key: dict[str, int] = {}
+    for row in _rows(path, columns, delimiter):
+        records.append(build(row))
+        value = row.values[key]
+        if value in lines_by_key:
+            raise row.error(key, f"repeated value {value!r}, already on line {lines_by_key[value]}")
+        lines_by_key[value] = row.line
+    return tuple(records)
+
+
+def _rows(path: Path, columns: tuple[str, ...], delimiter: str) -> Iterator[_Row]:
+    """The records of a CSV file whose header names exactly columns, in any order."""
+    # strict: malformed quoting is an error, never a silently different value ("U3"X as U3X).
+    reader = csv.DictReader(
+        io.StringIO(_decode(path), newline=""), delimiter=delimiter, strict=True
+    )
+    try:
+        header = reader.fieldnames or []
+        if sorted(header) != sorted(columns):
+            found = ", ".join(header) or "none"
+            raise DatasetError(
+                path.name, f"expected the columns {', '.join(columns)}, found {found}", line=1
+            )
+        for values in reader:
+            # DictReader keeps extra fields under None and fills missing ones with None.
+            if None in values or None in values.values():
+                raise DatasetError(
+                    path.name, f"expected {len(columns)} fields", line=reader.line_num
+                )
+            yield _Row(path.name, reader.line_num, values)
+    except csv.Error as error:
+        # The parser's own count: DictReader updates its line_num only after a valid row.
+        line = reader.reader.line_num
+        raise DatasetError(path.name, f"malformed CSV ({error})", line=line) from error
+
+
+def _decode(path: Path) -> str:
+    """The whole text of a file: UTF-8, with or without a BOM."""
+    try:
+        data = path.read_bytes()
+    except OSError as error:
+        raise DatasetError(path.name, f"the file cannot be read ({error.strerror})") from error
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError as error:
+        # error.start counts from the start of error.object, which leaves the BOM out.
+        line = error.object.count(b"\n", 0, error.start) + 1
+        raise DatasetError(path.name, "the text is not valid UTF-8", line=line) from error
