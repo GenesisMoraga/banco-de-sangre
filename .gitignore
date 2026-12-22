@@ -221,3 +221,27 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Environment variables
+.env.*
+!.env.example
+
+# AI coding assistants - local configuration
+.claude/settings.local.json
+CLAUDE.local.md
+
+# IDE local settings
+.idea/
+.vscode/
+
+# Operating system files
+.DS_Store
+Thumbs.db
+
+# PostgreSQL local data
+postgres_data/
+pgdata/
+
+# Django collected static files
+staticfiles/
+
