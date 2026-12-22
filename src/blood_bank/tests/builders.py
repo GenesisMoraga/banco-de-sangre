@@ -4,7 +4,7 @@ Each builder inserts a row that satisfies every constraint; keyword arguments ov
 Values are literals, independent of the domain enums and functions under test.
 """
 
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from itertools import count
 
 from blood_bank.models import (
@@ -108,3 +108,48 @@ def create_event(**fields) -> BloodUnitEvent:
     if "unit" not in fields and "unit_id" not in fields:
         defaults["unit"] = create_unit()
     return BloodUnitEvent.objects.create(**(defaults | fields))
+
+
+def create_available_unit(**fields) -> BloodUnit:
+    """An available unit with the event that registered it, at its created_at."""
+    unit = create_unit(**fields)
+    create_event(unit=unit, occurred_at=unit.created_at)
+    return unit
+
+
+def create_reserved_unit(
+    *, origin: str = "request", reserved_at: datetime = AT, **fields
+) -> Reservation:
+    """A unit reserved at reserved_at for 24 hours, with a coherent history: registered then
+    reserved for a request, or imported as reserved (legacy_import)."""
+    unit = create_unit(status="reserved", created_at=reserved_at, **fields)
+    request = None
+    if origin == "request":
+        request = create_request(requested_at=reserved_at, processed_at=reserved_at)
+    reservation = create_reservation(
+        unit=unit,
+        origin=origin,
+        request=request,
+        created_at=reserved_at,
+        expires_at=reserved_at + timedelta(hours=24),
+    )
+    if origin == "request":
+        create_event(unit=unit, occurred_at=reserved_at)
+        create_event(
+            unit=unit,
+            from_status="available",
+            to_status="reserved",
+            reason="reserved",
+            reservation=reservation,
+            request=request,
+            occurred_at=reserved_at,
+        )
+    else:
+        create_event(
+            unit=unit,
+            to_status="reserved",
+            reason="imported",
+            reservation=reservation,
+            occurred_at=reserved_at,
+        )
+    return reservation

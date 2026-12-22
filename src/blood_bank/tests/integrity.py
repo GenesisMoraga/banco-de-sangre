@@ -7,7 +7,14 @@ from typing import Final
 import pytest
 from django.db import IntegrityError, transaction
 
-from blood_bank.models import BloodUnit, BloodUnitEvent, Reservation
+from blood_bank.models import (
+    BloodRequest,
+    BloodUnit,
+    BloodUnitEvent,
+    Donor,
+    HealthcareFacility,
+    Reservation,
+)
 
 # The event that opens a reservation, by its origin.
 OPENING_REASON: Final = {"request": "reserved", "legacy_import": "imported"}
@@ -27,6 +34,12 @@ def assert_violates(create: Callable[[], object], *constraints: str) -> None:
     with pytest.raises(IntegrityError) as caught, transaction.atomic():
         create()
     assert caught.value.__cause__.diag.constraint_name in constraints
+
+
+def stored_rows() -> dict[str, list[dict]]:
+    """Every stored row, to prove an operation wrote nothing or rolled back completely."""
+    models = (Donor, HealthcareFacility, BloodUnit, BloodRequest, Reservation, BloodUnitEvent)
+    return {model.__name__: list(model.objects.order_by("pk").values()) for model in models}
 
 
 def assert_invariants() -> None:
