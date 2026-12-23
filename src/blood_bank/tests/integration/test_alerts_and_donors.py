@@ -51,7 +51,7 @@ def terminal_unit(status: str, **fields) -> str:
 def expiring(at: datetime) -> list[tuple[str, str, int]]:
     return [
         (item.unit.unit_id, item.status, item.days_left)
-        for item in alerts(at, thresholds()).expiring_units
+        for item in alerts(FakeClock(at), thresholds()).expiring_units
     ]
 
 
@@ -100,7 +100,7 @@ def test_8_the_days_left_count_from_the_local_date_of_the_instant():
 def stock_alerts(at: datetime, limits: Thresholds) -> dict[str, tuple[int, int]]:
     return {
         stock.blood_group: (stock.available_units, stock.threshold)
-        for stock in alerts(at, limits).low_stock
+        for stock in alerts(FakeClock(at), limits).low_stock
     }
 
 
@@ -136,7 +136,7 @@ def test_8_r7_reads_write_nothing_and_take_one_query(django_assert_num_queries):
     before = stored_rows()
 
     with django_assert_num_queries(1):
-        result = alerts(NOON, thresholds(O_NEG=5))
+        result = alerts(FakeClock(NOON), thresholds(O_NEG=5))
 
     assert result.at == NOON
     assert stored_rows() == before
@@ -158,7 +158,7 @@ def test_7_eligible_donors_of_the_group_are_called_longest_without_donating_firs
     create_donor(donor_id="D-POS", blood_group="O+", last_donation_on=date(2026, 1, 1))
     before = stored_rows()
 
-    call = donor_call_list(BloodGroup.O_NEG, NOON, thresholds())
+    call = donor_call_list(BloodGroup.O_NEG, FakeClock(NOON), thresholds())
 
     assert [donor.donor_id for donor in call.donors] == ["D-91", "D-90", "D-90B"]
     assert call.at == NOON
@@ -168,7 +168,7 @@ def test_7_eligible_donors_of_the_group_are_called_longest_without_donating_firs
 def test_7_eligibility_counts_days_from_the_local_date_of_the_instant():
     # 90 days before 17-12 (the UTC date), 89 before 16-12 (the local date).
     create_donor(donor_id="D-1", blood_group="O-", last_donation_on=date(2026, 9, 18))
-    assert donor_call_list(BloodGroup.O_NEG, LATE_EVENING, thresholds()).donors == ()
+    assert donor_call_list(BloodGroup.O_NEG, FakeClock(LATE_EVENING), thresholds()).donors == ()
 
 
 @pytest.mark.parametrize(("units", "in_alert"), [(1, True), (2, False)])
@@ -178,7 +178,7 @@ def test_7_the_call_list_tells_whether_its_group_is_in_low_stock(units, in_alert
         create_available_unit(blood_group="O-")
     create_available_unit(blood_group="A-")
 
-    call = donor_call_list(BloodGroup.O_NEG, NOON, thresholds(O_NEG=2, A_NEG=5))
+    call = donor_call_list(BloodGroup.O_NEG, FakeClock(NOON), thresholds(O_NEG=2, A_NEG=5))
 
     # The list does not depend on the alert.
     assert [donor.donor_id for donor in call.donors] == ["D-1"]
@@ -192,7 +192,7 @@ def test_7_the_call_list_tells_whether_its_group_is_in_low_stock(units, in_alert
 
 def test_7_a_group_without_eligible_donors_has_an_empty_list():
     create_donor(donor_id="D-1", blood_group="O-", last_donation_on=date(2026, 12, 1))
-    call = donor_call_list(BloodGroup.AB_NEG, NOON, thresholds(AB_NEG=2))
+    call = donor_call_list(BloodGroup.AB_NEG, FakeClock(NOON), thresholds(AB_NEG=2))
     assert (call.donors, call.stock.in_alert) == ((), True)
 
 
@@ -213,12 +213,12 @@ def test_d6_the_call_list_and_its_stock_are_read_from_one_snapshot(monkeypatch):
         return stocks
 
     monkeypatch.setattr(reporting, "_group_stocks", donated_between_the_two_queries)
-    call = donor_call_list(BloodGroup.O_NEG, NOON, limits)
+    call = donor_call_list(BloodGroup.O_NEG, FakeClock(NOON), limits)
 
     # Before the donation: 9 units, in alert, and D-1 still eligible.
     assert (call.stock.available_units, call.stock.in_alert) == (9, True)
     assert [donor.donor_id for donor in call.donors] == ["D-1"]
 
     monkeypatch.undo()
-    later = donor_call_list(BloodGroup.O_NEG, NOON, limits)
+    later = donor_call_list(BloodGroup.O_NEG, FakeClock(NOON), limits)
     assert (later.stock.available_units, later.stock.in_alert, later.donors) == (10, False, ())

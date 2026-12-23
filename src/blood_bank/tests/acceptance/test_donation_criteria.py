@@ -48,7 +48,7 @@ def test_ca4_donations_expire_by_component_and_platelets_alert_one_day_before(fa
     }
     assert set(BloodUnit.objects.values_list("status", flat=True)) == {"available"}
 
-    expiring = {item.unit.unit_id: item for item in alerts(fake_clock(), THRESHOLDS).expiring_units}
+    expiring = {item.unit.unit_id: item for item in alerts(fake_clock, THRESHOLDS).expiring_units}
     platelets = expiring["CA4-PQ"]
     assert (platelets.status, platelets.days_left) == ("available", 1)
     # The example's text, pinned here: the services return structured data.
@@ -68,7 +68,7 @@ def test_ca7_only_donors_90_days_or_more_since_their_last_donation_are_called(fa
     before = stored_rows()
 
     # No O- unit in stock: the group is in alert, the situation that calls for donors.
-    call = donor_call_list(BloodGroup(ca7.blood_group), fake_clock(), THRESHOLDS)
+    call = donor_call_list(BloodGroup(ca7.blood_group), fake_clock, THRESHOLDS)
 
     assert tuple(donor.donor_id for donor in call.donors) == ca7.expected_eligible_donor_ids
     assert (call.stock.available_units, call.stock.in_alert) == (0, True)

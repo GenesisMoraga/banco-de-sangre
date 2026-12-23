@@ -1,6 +1,7 @@
 """#40: reads report effective statuses without maintenance and never write (plan section 6)."""
 
-from datetime import date, timedelta
+from collections.abc import Callable
+from datetime import date, datetime, timedelta
 
 import pytest
 
@@ -41,7 +42,7 @@ def test_40_a_reserved_unit_is_read_with_its_effective_status(expires_on, when, 
     unit_id = create_reserved_unit(reserved_at=AT, expires_on=expires_on).unit_id
     before = stored_rows()
 
-    view = unit_view(unit_id, when)
+    view = unit_view(unit_id, FakeClock(when))
 
     assert (view.unit.unit_id, view.unit.status, view.status) == (unit_id, "reserved", effective)
     assert stored_rows() == before
@@ -61,7 +62,7 @@ def test_40_an_unreserved_unit_is_read_with_its_effective_status(status, expires
     unit = create_unit(status=status, expires_on=expires_on)
     create_event(unit=unit, to_status=status, reason="imported")
 
-    assert unit_view(unit.unit_id, AT).status == effective
+    assert unit_view(unit.unit_id, FakeClock(AT)).status == effective
 
 
 def test_a_unit_is_read_with_its_history_in_the_canonical_order():
@@ -71,15 +72,15 @@ def test_a_unit_is_read_with_its_history_in_the_canonical_order():
         unit=unit, from_status="available", to_status="discarded", reason="expired", occurred_at=AT
     )
 
-    view = unit_view(unit.unit_id, AT)
+    view = unit_view(unit.unit_id, FakeClock(AT))
 
     assert [event.pk for event in view.events] == [registered.pk, expired.pk]
     assert all(isinstance(event, BloodUnitEvent) for event in view.events)
 
 
 def test_an_unknown_unit_or_request_reads_as_none():
-    assert unit_view("U-NONE", AT) is None
-    assert request_view("REQ-NONE", AT) is None
+    assert unit_view("U-NONE", FakeClock(AT)) is None
+    assert request_view("REQ-NONE", FakeClock(AT)) is None
 
 
 @pytest.mark.parametrize(
@@ -95,7 +96,7 @@ def test_40_a_request_is_read_with_its_original_outcome_and_effective_reservatio
     before = stored_rows()
     later = fake_clock.current + timedelta(hours=24)
 
-    view = request_view(result.request.request_id, later)
+    view = request_view(result.request.request_id, FakeClock(later))
 
     assert (view.request.outcome, view.request.reserved_quantity, view.at) == (
         "fulfilled",
@@ -116,7 +117,8 @@ def test_a_read_at_an_instant_before_the_latest_write_is_not_a_clock_regression(
     red_cells("S-1", "O+", date(2026, 12, 30))
     result = allocate(new_request(facility), fake_clock)
 
-    view = request_view(result.request.request_id, fake_clock.current - timedelta(hours=1))
+    an_hour_earlier = FakeClock(fake_clock.current - timedelta(hours=1))
+    view = request_view(result.request.request_id, an_hour_earlier)
 
     assert [status for _, status in view.reservations] == ["active"]
 
@@ -129,10 +131,10 @@ def test_reads_take_a_fixed_number_of_queries(facility, fake_clock, django_asser
 
     # The request, then its reservations with their units.
     with django_assert_num_queries(2):
-        request_view(request_id, fake_clock.current)
+        request_view(request_id, fake_clock)
     # The unit with its hold end, then its events.
     with django_assert_num_queries(2):
-        unit_view(unit_id, fake_clock.current)
+        unit_view(unit_id, fake_clock)
 
 
 def committed_meanwhile(write) -> None:
@@ -141,6 +143,23 @@ def committed_meanwhile(write) -> None:
     worker.start()
     worker.join(TIMEOUT_SECONDS)
     worker.value()
+
+
+class CommitRightAfterReading:
+    """The clock of a read (D11): it answers at, then, on its first call, lets write commit in
+    another connection before the read goes on, as a commit landing right after the read took
+    its instant. calls counts the instants the read took."""
+
+    def __init__(self, at: datetime, write: Callable[[], object]) -> None:
+        self.at = at
+        self._write = write
+        self.calls = 0
+
+    def __call__(self) -> datetime:
+        self.calls += 1
+        if self.calls == 1:
+            committed_meanwhile(self._write)
+        return self.at
 
 
 @pytest.mark.django_db(transaction=True)
@@ -154,12 +173,12 @@ def test_d5_a_unit_and_its_history_are_read_from_one_snapshot(monkeypatch):
         return read_status(unit, **kwargs)
 
     monkeypatch.setattr(reporting, "effective_status", discarded_between_the_two_queries)
-    view = unit_view(unit_id, noon)
+    view = unit_view(unit_id, FakeClock(noon))
 
     assert view.status == "available"
     assert [event.reason for event in view.events] == ["donation_registered"]
 
     monkeypatch.undo()
-    later = unit_view(unit_id, noon)
+    later = unit_view(unit_id, FakeClock(noon))
     assert later.status == "discarded"
     assert [event.reason for event in later.events] == ["donation_registered", "manual_discard"]

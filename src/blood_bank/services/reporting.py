@@ -2,11 +2,12 @@
 
 Nothing here takes the inventory lock, runs the monotonic guard or persists an expiry: each read
 applies the due expiries in memory with the domain's effective statuses, so it is right whether
-or not the maintenance has run. A read of several statements runs in one snapshot (_snapshot).
+or not the maintenance has run. Like the writes, a read receives a time provider, now: it runs in
+one snapshot and takes its instant once, after the snapshot (_read_at).
 """
 
 from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -28,7 +29,8 @@ from blood_bank.services.inventory import effective_status, live_units
 @dataclass(frozen=True)
 class UnitView:
     unit: BloodUnit
-    # The effective status at the instant of the read.
+    at: datetime
+    # The effective status at `at`.
     status: UnitStatus
     # The persisted history, in the canonical order (occurred_at, id).
     events: tuple[BloodUnitEvent, ...]
@@ -45,37 +47,47 @@ class RequestView:
 
 
 @contextmanager
-def _snapshot() -> Iterator[None]:
-    """One read-only view of the database for the statements of a read (D5, D6).
+def _read_at(now: Callable[[], datetime]) -> Iterator[datetime]:
+    """One read-only snapshot of the database for a read, and the instant it is read at (D5, D6,
+    D11).
 
     In READ COMMITTED each statement sees the latest commits, so a write committed between two
     statements would mix two states that never existed together. REPEATABLE READ makes every
-    statement see the database as of the first one; READ ONLY makes PostgreSQL refuse a write.
-    Only the outermost transaction can set them: inside an outer atomic() (a test's) the read
-    runs in that transaction, with its isolation, so callers must not wrap reads in one.
+    statement see the database as of the first query; READ ONLY makes PostgreSQL refuse a write.
+    SET TRANSACTION does not take that snapshot, the first query does: the instant is read only
+    after it. Every row the read sees was then committed before its instant, and no instant a
+    writer recorded is after it, as long as the clock never goes back (plan section 4). It is not
+    the inventory as it was at that instant: a write whose instant precedes it but that commits
+    after the snapshot is not seen.
+
+    Only the outermost transaction can set the isolation: inside an outer atomic() (a test's) the
+    read runs in that transaction, with its isolation, so callers must not wrap reads in one.
     """
     if connection.in_atomic_block:
-        yield
+        yield now()
         return
     with transaction.atomic():
         with connection.cursor() as cursor:
             cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        yield
+            cursor.execute("SELECT 1")
+        yield now()
 
 
-def unit_view(unit_id: str, at: datetime) -> UnitView | None:
-    """A unit with its effective status at at and its history; None if it does not exist."""
-    with _snapshot():
+def unit_view(unit_id: str, now: Callable[[], datetime]) -> UnitView | None:
+    """A unit with its effective status and its history; None if it does not exist."""
+    with _read_at(now) as at:
         unit = BloodUnit.objects.with_hold_end().filter(pk=unit_id).first()
         if unit is None:
             return None
         status = effective_status(unit, at=at, today=clock.local_date(at))
-        return UnitView(unit=unit, status=status, events=tuple(unit.events.chronological()))
+        events = tuple(unit.events.chronological())
+        return UnitView(unit=unit, at=at, status=status, events=events)
 
 
-def request_view(request_id: str, at: datetime) -> RequestView | None:
-    """A stored request as allocate() answered it, read at at; None if it does not exist."""
-    with _snapshot():
+def request_view(request_id: str, now: Callable[[], datetime]) -> RequestView | None:
+    """A stored request as allocate() answered it, with its reservations' effective statuses;
+    None if it does not exist."""
+    with _read_at(now) as at:
         stored = BloodRequest.objects.filter(pk=request_id).first()
         if stored is None:
             return None
@@ -123,15 +135,16 @@ class DonorCallList:
     stock: GroupStock
 
 
-def alerts(at: datetime, thresholds: Thresholds) -> Alerts:
-    """R7 at at: the units about to expire and the red cell groups in low stock.
+def alerts(now: Callable[[], datetime], thresholds: Thresholds) -> Alerts:
+    """R7: the units about to expire and the red cell groups in low stock.
 
     Both come from one read of the units that can still change (available or reserved), with
     the due expiries applied in memory: an expired unit is neither about to expire nor in stock,
     and a unit whose hold is over is available again.
     """
+    with _read_at(now) as at:
+        units = list(live_units())
     today = clock.local_date(at)
-    units = list(live_units())
     expiring = [
         ExpiringUnit(
             unit=unit,
@@ -152,11 +165,13 @@ def alerts(at: datetime, thresholds: Thresholds) -> Alerts:
     )
 
 
-def donor_call_list(blood_group: BloodGroup, at: datetime, thresholds: Thresholds) -> DonorCallList:
-    """R8 at at: the group's eligible donors in call order, whether or not the group is in low
-    stock (R7), which the result also reports."""
-    today = clock.local_date(at)
-    with _snapshot():
+def donor_call_list(
+    blood_group: BloodGroup, now: Callable[[], datetime], thresholds: Thresholds
+) -> DonorCallList:
+    """R8: the group's eligible donors in call order, whether or not the group is in low stock
+    (R7), which the result also reports."""
+    with _read_at(now) as at:
+        today = clock.local_date(at)
         units = live_units().filter(blood_group=blood_group)
         [stock] = _group_stocks(units, [blood_group], thresholds, at=at, today=today)
         candidates = [
