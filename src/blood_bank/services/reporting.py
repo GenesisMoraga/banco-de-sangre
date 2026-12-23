@@ -5,18 +5,24 @@ applies the due expiries in memory with the domain's effective statuses, so it i
 or not the maintenance has run. A read of several statements runs in one snapshot (_snapshot).
 """
 
-from collections.abc import Iterator
+from collections import Counter
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 
 from django.db import connection, transaction
 
 from blood_bank import clock
+from blood_bank.domain.alerts import is_expiring_soon, is_low_stock
+from blood_bank.domain.blood import BloodGroup, Component, days_until_expiration
+from blood_bank.domain.donors import CandidateDonor
+from blood_bank.domain.donors import donor_call_list as call_order
 from blood_bank.domain.lifecycle import ReservationStatus, UnitStatus
-from blood_bank.models import BloodRequest, BloodUnit, BloodUnitEvent, Reservation
+from blood_bank.integrations.dataset import Thresholds
+from blood_bank.models import BloodRequest, BloodUnit, BloodUnitEvent, Donor, Reservation
 from blood_bank.services.allocation import effective_reservations
-from blood_bank.services.inventory import effective_status
+from blood_bank.services.inventory import effective_status, live_units
 
 
 @dataclass(frozen=True)
@@ -40,7 +46,7 @@ class RequestView:
 
 @contextmanager
 def _snapshot() -> Iterator[None]:
-    """One read-only view of the database for the statements of a read (D5).
+    """One read-only view of the database for the statements of a read (D5, D6).
 
     In READ COMMITTED each statement sees the latest commits, so a write committed between two
     statements would mix two states that never existed together. REPEATABLE READ makes every
@@ -75,3 +81,116 @@ def request_view(request_id: str, at: datetime) -> RequestView | None:
             return None
         reservations = effective_reservations(stored, at=at, today=clock.local_date(at))
         return RequestView(request=stored, at=at, reservations=reservations)
+
+
+@dataclass(frozen=True)
+class ExpiringUnit:
+    unit: BloodUnit
+    # The effective status at the instant of the read: available or reserved.
+    status: UnitStatus
+    # Days before its expiry date, counted from the local date of the read.
+    days_left: int
+
+
+@dataclass(frozen=True)
+class GroupStock:
+    """The red cell units of a group effectively available, against its threshold (R7)."""
+
+    blood_group: BloodGroup
+    available_units: int
+    threshold: int
+
+    @property
+    def in_alert(self) -> bool:
+        return is_low_stock(self.available_units, self.threshold)
+
+
+@dataclass(frozen=True)
+class Alerts:
+    at: datetime
+    # By expiry date, then unit_id.
+    expiring_units: tuple[ExpiringUnit, ...]
+    # Only the groups in alert, in the order of BloodGroup.
+    low_stock: tuple[GroupStock, ...]
+
+
+@dataclass(frozen=True)
+class DonorCallList:
+    """The donors to call for a group, in call order (R8), and that group's stock (R7)."""
+
+    at: datetime
+    donors: tuple[CandidateDonor, ...]
+    stock: GroupStock
+
+
+def alerts(at: datetime, thresholds: Thresholds) -> Alerts:
+    """R7 at at: the units about to expire and the red cell groups in low stock.
+
+    Both come from one read of the units that can still change (available or reserved), with
+    the due expiries applied in memory: an expired unit is neither about to expire nor in stock,
+    and a unit whose hold is over is available again.
+    """
+    today = clock.local_date(at)
+    units = list(live_units())
+    expiring = [
+        ExpiringUnit(
+            unit=unit,
+            status=effective_status(unit, at=at, today=today),
+            days_left=days_until_expiration(unit.expires_on, today),
+        )
+        for unit in units
+        if is_expiring_soon(
+            Component(unit.component), unit.expires_on, today, thresholds.expiry_alert_days
+        )
+    ]
+    expiring.sort(key=lambda item: (item.unit.expires_on, item.unit.unit_id))
+    stocks = _group_stocks(units, BloodGroup, thresholds, at=at, today=today)
+    return Alerts(
+        at=at,
+        expiring_units=tuple(expiring),
+        low_stock=tuple(stock for stock in stocks if stock.in_alert),
+    )
+
+
+def donor_call_list(blood_group: BloodGroup, at: datetime, thresholds: Thresholds) -> DonorCallList:
+    """R8 at at: the group's eligible donors in call order, whether or not the group is in low
+    stock (R7), which the result also reports."""
+    today = clock.local_date(at)
+    with _snapshot():
+        units = live_units().filter(blood_group=blood_group)
+        [stock] = _group_stocks(units, [blood_group], thresholds, at=at, today=today)
+        candidates = [
+            CandidateDonor(
+                donor_id=donor.donor_id,
+                blood_group=BloodGroup(donor.blood_group),
+                last_donation_on=donor.last_donation_on,
+                deferred=donor.deferred,
+            )
+            for donor in Donor.objects.filter(blood_group=blood_group)
+        ]
+    return DonorCallList(at=at, donors=call_order(blood_group, candidates, today), stock=stock)
+
+
+def _group_stocks(
+    units: Iterable[BloodUnit],
+    groups: Iterable[BloodGroup],
+    thresholds: Thresholds,
+    *,
+    at: datetime,
+    today: date,
+) -> list[GroupStock]:
+    """The red cell units effectively available of each group, against its threshold (R7)."""
+    available = Counter(
+        unit.blood_group
+        for unit in units
+        if unit.component == Component.RED_CELLS
+        and effective_status(unit, at=at, today=today) == UnitStatus.AVAILABLE
+    )
+    return [
+        GroupStock(
+            blood_group=group,
+            available_units=available[group],
+            threshold=thresholds.stock_by_group[group],
+        )
+        for group in groups
+    ]
