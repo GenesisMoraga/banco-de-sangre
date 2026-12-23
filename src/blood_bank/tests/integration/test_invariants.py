@@ -174,8 +174,10 @@ def test_the_opening_event_happens_when_the_reservation_is_created():
     ],
 )
 def test_every_closed_reservation_has_its_closing_event(status, to_status, wrong_reason):
-    reservation = reserve(donated(to_status), status=status, finished_at=T2)
-    close(reservation, to_status, wrong_reason)
+    # An expired reservation finishes once its hold is over (CHECK since stage 8).
+    at = HOLD_END if status == "expired" else T2
+    reservation = reserve(donated(to_status), status=status, finished_at=at)
+    close(reservation, to_status, wrong_reason, at=at)
     with pytest.raises(
         AssertionError, match=f"reservation {reservation.pk} is {status} without its closing event"
     ):
@@ -469,17 +471,26 @@ def test_r5_an_expired_unit_is_not_reserved():
 
 
 @pytest.mark.parametrize(
-    "to_status, reason, status, at, problem",
+    "to_status, reason, status, finished_at, at, problem",
     [
-        ("available", "reservation_expired", "expired", HOLD_END - MICROSECOND, "is not over"),
-        ("transfused", "transfused", "transfused", HOLD_END, "is over"),
-        ("discarded", "manual_discard", "unit_discarded", HOLD_END, "is over"),
+        (
+            "available",
+            "reservation_expired",
+            "expired",
+            HOLD_END,
+            HOLD_END - MICROSECOND,
+            "is not over",
+        ),
+        ("transfused", "transfused", "transfused", T2, HOLD_END, "is over"),
+        ("discarded", "manual_discard", "unit_discarded", HOLD_END, HOLD_END, "is over"),
     ],
 )
 def test_r2_a_hold_is_released_once_it_is_over_and_used_only_before(
-    to_status, reason, status, at, problem
+    to_status, reason, status, finished_at, at, problem
 ):
-    reservation = reserve(donated(to_status), status=status, finished_at=at)
+    """The event's own instant: PostgreSQL already rejects an expired or transfused reservation
+    that finishes on the wrong side of expires_at (test_reservation_constraints.py)."""
+    reservation = reserve(donated(to_status), status=status, finished_at=finished_at)
     event = close(reservation, to_status, reason, at=at)
     with pytest.raises(AssertionError, match=violation(event, f"the hold {problem}")):
         assert_invariants()

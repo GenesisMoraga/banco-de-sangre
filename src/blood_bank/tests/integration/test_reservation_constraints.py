@@ -1,6 +1,6 @@
 """#10: PostgreSQL constraints of reservations, the only source of their timing."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from django.db.models import ProtectedError
@@ -18,6 +18,7 @@ pytestmark = pytest.mark.django_db
 
 LATER = datetime(2026, 12, 16, 15, 0, tzinfo=UTC)
 EARLIER = datetime(2026, 12, 16, 10, 0, tzinfo=UTC)
+MICROSECOND = timedelta(microseconds=1)
 
 
 def test_an_active_reservation_for_a_request_is_accepted():
@@ -33,16 +34,45 @@ def test_a_legacy_reservation_has_no_request():
     assert create_reservation(origin="legacy_import", request=None).request is None
 
 
-@pytest.mark.parametrize("status", ["transfused", "expired", "unit_discarded"])
-@pytest.mark.parametrize("finished_at", [AT, LATER], ids=["at creation", "later"])
+@pytest.mark.parametrize(
+    ("status", "finished_at"),
+    [
+        ("transfused", AT),
+        ("transfused", AT_PLUS_24_HOURS - MICROSECOND),
+        ("expired", AT_PLUS_24_HOURS),
+        ("expired", AT_PLUS_24_HOURS + MICROSECOND),
+        ("unit_discarded", AT),
+        ("unit_discarded", AT_PLUS_24_HOURS + MICROSECOND),
+    ],
+)
 def test_a_closed_reservation_has_its_finish_instant(status, finished_at):
     create_reservation(status=status, finished_at=finished_at)
 
 
+@pytest.mark.parametrize("finished_at", [AT, AT_PLUS_24_HOURS - MICROSECOND])
+def test_r2_a_reservation_expires_only_once_its_hold_is_over(finished_at):
+    assert_violates(
+        lambda: create_reservation(status="expired", finished_at=finished_at),
+        "reservation_expired_once_its_hold_ends",
+    )
+
+
+@pytest.mark.parametrize("finished_at", [AT_PLUS_24_HOURS, AT_PLUS_24_HOURS + MICROSECOND])
+def test_r2_a_reservation_is_transfused_only_while_its_hold_lasts(finished_at):
+    assert_violates(
+        lambda: create_reservation(status="transfused", finished_at=finished_at),
+        "reservation_transfused_while_its_hold_lasts",
+    )
+
+
 def test_a_unit_keeps_its_closed_reservations_next_to_the_active_one():
     unit = create_unit(status="reserved")
-    for status in ("expired", "expired", "transfused"):
-        create_reservation(unit=unit, status=status, finished_at=LATER)
+    for status, finished_at in (
+        ("expired", AT_PLUS_24_HOURS),
+        ("expired", AT_PLUS_24_HOURS),
+        ("transfused", LATER),
+    ):
+        create_reservation(unit=unit, status=status, finished_at=finished_at)
     create_reservation(unit=unit)
     assert unit.reservations.count() == 4
 
@@ -112,7 +142,10 @@ def test_a_closed_reservation_needs_its_finish_instant(status):
 def test_a_reservation_cannot_finish_before_it_is_created():
     assert_violates(
         lambda: create_reservation(
-            created_at=AT, expires_at=AT_PLUS_24_HOURS, status="expired", finished_at=EARLIER
+            created_at=AT,
+            expires_at=AT_PLUS_24_HOURS,
+            status="unit_discarded",
+            finished_at=EARLIER,
         ),
         "reservation_finishes_after_creation",
     )

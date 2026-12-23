@@ -297,6 +297,19 @@ class Reservation(models.Model):
                 condition=Q(finished_at__isnull=True) | Q(finished_at__gte=F("created_at")),
                 name="%(class)s_finishes_after_creation",
             ),
+            # The order of the instants only, whatever the hold lasts (R2): a hold ends at
+            # expires_at, so a reservation expires from then on and is transfused only before.
+            # unit_discarded has no such rule: a unit expires or is withdrawn at any time.
+            models.CheckConstraint(
+                condition=~Q(status=ReservationStatus.EXPIRED.value)
+                | Q(finished_at__gte=F("expires_at")),
+                name="%(class)s_expired_once_its_hold_ends",
+            ),
+            models.CheckConstraint(
+                condition=~Q(status=ReservationStatus.TRANSFUSED.value)
+                | Q(finished_at__lt=F("expires_at")),
+                name="%(class)s_transfused_while_its_hold_lasts",
+            ),
         ]
 
     def __str__(self) -> str:
