@@ -19,7 +19,7 @@ from datetime import date, datetime
 from typing import Final
 
 from django.db import OperationalError, connection, transaction
-from django.db.models import Max
+from django.db.models import Max, QuerySet
 
 from blood_bank import clock
 from blood_bank.domain.lifecycle import (
@@ -246,23 +246,25 @@ def apply_expirations(tx: InventoryTransaction) -> list[BloodUnitEvent]:
     a reservation whose 24 hours are over (expires_at <= tx.at) returns its unit to available.
     Both are recorded at tx.at, the processing instant. Running it again writes nothing.
     """
-    hold_ends = dict(
-        Reservation.objects.filter(status=ReservationStatus.ACTIVE).values_list(
-            "unit_id", "expires_at"
-        )
-    )
-    live = (
-        BloodUnit.objects.filter(status__in=[UnitStatus.AVAILABLE, UnitStatus.RESERVED])
-        .order_by("unit_id")
-        .values_list("unit_id", "status", "expires_on")
-    )
     events = []
-    for unit_id, stored, expires_on in live:
-        status = UnitStatus(stored)
-        effective = effective_unit_status(
-            status, expires_on, hold_ends.get(unit_id), at=tx.at, today=tx.today
-        )
+    for unit in live_units().order_by("unit_id"):
+        status = UnitStatus(unit.status)
+        effective = effective_status(unit, at=tx.at, today=tx.today)
         if effective != status:
             reason = EXPIRY_REASONS[effective]
-            events.append(transition_unit(tx, unit_id, status, effective, reason))
+            events.append(transition_unit(tx, unit.unit_id, status, effective, reason))
     return events
+
+
+def live_units() -> QuerySet[BloodUnit]:
+    """The units an expiry can still change (available or reserved), with their hold end."""
+    return BloodUnit.objects.filter(
+        status__in=[UnitStatus.AVAILABLE, UnitStatus.RESERVED]
+    ).with_hold_end()
+
+
+def effective_status(unit: BloodUnit, *, at: datetime, today: date) -> UnitStatus:
+    """The domain's effective status of a unit read with_hold_end(), at at (today its date)."""
+    return effective_unit_status(
+        UnitStatus(unit.status), unit.expires_on, unit.hold_ends_at, at=at, today=today
+    )

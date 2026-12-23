@@ -8,7 +8,7 @@ from enum import StrEnum
 from typing import Final
 
 from django.db import models
-from django.db.models import F, Q
+from django.db.models import F, OuterRef, Q, Subquery
 
 from blood_bank.domain.allocation import AllocationOutcome, RejectionReason
 from blood_bank.domain.blood import BloodGroup, Component
@@ -137,6 +137,18 @@ class HealthcareFacility(models.Model):
         return f"{self.deis_code} {self.name}"
 
 
+class BloodUnitQuerySet(models.QuerySet):
+    def with_hold_end(self) -> "BloodUnitQuerySet":
+        """Each unit with hold_ends_at: the expires_at of its active reservation, or None.
+
+        In the same statement as the unit, so the pair is always read from one snapshot.
+        """
+        active = Reservation.objects.filter(
+            unit=OuterRef("pk"), status=ReservationStatus.ACTIVE.value
+        )
+        return self.annotate(hold_ends_at=Subquery(active.values("expires_at")[:1]))
+
+
 class BloodUnit(models.Model):
     unit_id = models.CharField(primary_key=True, max_length=ID_LENGTH)
     blood_group = enum_field(BloodGroup)
@@ -147,6 +159,8 @@ class BloodUnit(models.Model):
     # PROTECT everywhere: deleting a referenced row would erase history.
     donor = models.ForeignKey(Donor, on_delete=models.PROTECT, null=True, related_name="units")
     created_at = models.DateTimeField()
+
+    objects = BloodUnitQuerySet.as_manager()
 
     class Meta:
         constraints = [
