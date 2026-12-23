@@ -7,8 +7,11 @@ transaction writes. The lock is cooperative: it serializes the writers that foll
 
 One use case opens one inventory transaction, and every helper it calls receives that same tx: a
 service never opens an inventory transaction inside another one, which would give one operation
-two instants and two monotonic checks. An outer atomic() that is not an inventory transaction (a
-test's, or a command's) is fine: see inventory_transaction().
+two instants and two monotonic checks. Under an outer atomic() that is not an inventory transaction
+(a test's) the writes still work, but they only commit if the outer transaction does. That is why
+the services return business rejections as results instead of raising them: an exception escaping
+the outer block would roll back the expiries the rejection must keep. Production callers (views,
+commands) do not wrap the services in a transaction.
 """
 
 import logging
@@ -94,7 +97,8 @@ def inventory_transaction(now: Callable[[], datetime]) -> Iterator[InventoryTran
     inventory advisory lock, and only then the effective instant at = now().
 
     READ COMMITTED, the default. Commit or rollback releases the lock. Inside an outer atomic()
-    (a test) this is a savepoint and the lock, reentrant, lasts until the outer transaction ends.
+    (a test) this is a savepoint: what it writes commits, and the lock, reentrant, is released,
+    only when the outer transaction ends.
 
     A lock timeout or a deadlock, while locking or later, raises InventoryBusyError; it is caught
     outside atomic(), once everything is rolled back. Other database errors propagate unchanged.
@@ -160,6 +164,7 @@ def transition_unit(
     reason: TransitionReason,
     *,
     request: BloodRequest | None = None,
+    note: str = "",
 ) -> BloodUnitEvent:
     """The only way a stored unit changes status (R2), with its event, in tx.
 
@@ -222,6 +227,7 @@ def transition_unit(
         reservation=reservation,
         request_id=request_id,
         occurred_at=tx.at,
+        note=note,
     )
 
 

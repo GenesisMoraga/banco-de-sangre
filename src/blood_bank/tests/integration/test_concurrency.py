@@ -20,6 +20,7 @@ from blood_bank.services.inventory import (
     apply_expirations,
     inventory_transaction,
 )
+from blood_bank.services.reservations import transfuse
 from blood_bank.tests import concurrency
 from blood_bank.tests.concurrency import (
     LockHolder,
@@ -232,6 +233,21 @@ def test_42_the_same_id_with_different_payloads_in_parallel_is_evaluated_once(fa
     stored = BloodRequest.objects.get()
     assert stored.fingerprint == request_fingerprint(new_request(facility, **payload))
     assert Reservation.objects.count() == stored.reserved_quantity == len(result.reservations)
+    assert_invariants()
+
+
+def test_18_the_same_reservation_transfused_twice_in_parallel_is_transfused_once(facility):
+    red_cells("S-1", "O+", date(2026, 12, 20))
+    clock = TickingClock(PROCESSED_AT)
+    reservation_id = allocate(new_request(facility), clock).reservations[0][0].pk
+
+    workers = contend(*[lambda: transfuse(reservation_id, clock)] * 2)
+
+    results = [worker.value() for worker in workers]
+    rejections = [result.rejection.code for result in results if result.rejection is not None]
+    assert rejections == ["RESERVATION_NOT_ACTIVE"]
+    assert BloodUnit.objects.get(pk="S-1").status == "transfused"
+    assert BloodUnitEvent.objects.filter(reason="transfused").count() == 1
     assert_invariants()
 
 
