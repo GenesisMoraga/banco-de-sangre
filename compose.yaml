@@ -33,16 +33,16 @@ services:
     ports:
       - "127.0.0.1:8000:8000"
     healthcheck:
-      # Healthy once Gunicorn serves the Django app: 200, or 404 while "/" has no route. Any other
-      # status (e.g. 400 from ALLOWED_HOSTS), a timeout or a refused connection is unhealthy.
-      # make up waits for this check.
+      # Healthy once Gunicorn serves the API: the Swagger UI page answers 200 without the database
+      # (bootstrap creates the tables) or generating the schema. Any other status (e.g. 400 from
+      # ALLOWED_HOSTS), a timeout or a refused connection is unhealthy. make up waits for it.
       test:
         - CMD
         - python
         - -c
         - >-
           import http.client as h; c = h.HTTPConnection("127.0.0.1", 8000, timeout=2);
-          c.request("GET", "/"); raise SystemExit(c.getresponse().status not in (200, 404))
+          c.request("GET", "/api/docs/"); raise SystemExit(c.getresponse().status != 200)
       interval: 2s
       timeout: 5s
       retries: 15
