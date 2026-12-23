@@ -11,13 +11,14 @@ two instants and two monotonic checks. An outer atomic() that is not an inventor
 test's, or a command's) is fine: see inventory_transaction().
 """
 
+import logging
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Final
 
-from django.db import connection, transaction
+from django.db import OperationalError, connection, transaction
 from django.db.models import Max
 
 from blood_bank import clock
@@ -44,6 +45,11 @@ from blood_bank.models import (
 # uses another key.
 INVENTORY_LOCK_KEY: Final = 1_002
 LOCK_TIMEOUT: Final = "5s"
+# SQLSTATE of the lock failures that leave nothing written and can be retried.
+LOCK_NOT_AVAILABLE: Final = "55P03"
+DEADLOCK_DETECTED: Final = "40P01"
+
+logger = logging.getLogger(__name__)
 
 
 class ClockRegressionError(Exception):
@@ -58,6 +64,13 @@ class ClockRegressionError(Exception):
         )
         self.at = at
         self.latest = latest
+
+
+class InventoryBusyError(Exception):
+    """The inventory could not be locked in time, or PostgreSQL broke a deadlock. Everything was
+    rolled back: the operation can be retried, with the same request_id for a request."""
+
+    code = ErrorCode.INVENTORY_BUSY
 
 
 class InventoryStateError(Exception):
@@ -82,18 +95,30 @@ def inventory_transaction(now: Callable[[], datetime]) -> Iterator[InventoryTran
 
     READ COMMITTED, the default. Commit or rollback releases the lock. Inside an outer atomic()
     (a test) this is a savepoint and the lock, reentrant, lasts until the outer transaction ends.
+
+    A lock timeout or a deadlock, while locking or later, raises InventoryBusyError; it is caught
+    outside atomic(), once everything is rolled back. Other database errors propagate unchanged.
     """
-    with transaction.atomic():
-        with connection.cursor() as cursor:
-            cursor.execute("SELECT set_config('lock_timeout', %s, true)", [LOCK_TIMEOUT])
-            cursor.execute("SELECT pg_advisory_xact_lock(%s)", [INVENTORY_LOCK_KEY])
-        at = now()
-        # Also rejects an instant without a timezone, before anything is written.
-        tx = InventoryTransaction(at=at, today=clock.local_date(at))
-        try:
-            yield tx
-        finally:
-            tx._open = False
+    try:
+        with transaction.atomic():
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT set_config('lock_timeout', %s, true)", [LOCK_TIMEOUT])
+                cursor.execute("SELECT pg_advisory_xact_lock(%s)", [INVENTORY_LOCK_KEY])
+            at = now()
+            # Also rejects an instant without a timezone, before anything is written.
+            tx = InventoryTransaction(at=at, today=clock.local_date(at))
+            try:
+                yield tx
+            finally:
+                tx._open = False
+    except OperationalError as error:
+        sqlstate = getattr(error.__cause__, "sqlstate", None)
+        if sqlstate == DEADLOCK_DETECTED:
+            # Writers that follow the protocol take the advisory lock first and cannot deadlock.
+            logger.warning("Inventory transaction rolled back by a deadlock: %s", error)
+        if sqlstate in (LOCK_NOT_AVAILABLE, DEADLOCK_DETECTED):
+            raise InventoryBusyError("The inventory is busy; retry the operation.") from error
+        raise
 
 
 def ensure_monotonic(tx: InventoryTransaction) -> None:

@@ -4,7 +4,7 @@ from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 
 import pytest
-from django.db import IntegrityError, connection
+from django.db import IntegrityError, OperationalError, connection
 
 from blood_bank.domain.lifecycle import InvalidTransitionError
 from blood_bank.management.commands.bootstrap import INITIALIZATION_LOCK_KEY
@@ -12,6 +12,7 @@ from blood_bank.models import BloodUnit, BloodUnitEvent, Reservation
 from blood_bank.services.inventory import (
     INVENTORY_LOCK_KEY,
     ClockRegressionError,
+    InventoryBusyError,
     InventoryStateError,
     inventory_transaction,
     transition_unit,
@@ -299,6 +300,36 @@ def test_12_a_failure_writing_the_event_rolls_the_transition_back(monkeypatch):
     monkeypatch.undo()
     assert stored_rows() == before
     assert BloodUnit.objects.get(pk=unit.pk).status == "available"
+
+
+def raise_sqlstate(condition: str) -> None:
+    """A real PostgreSQL error with the given condition name, raised by the server."""
+    with connection.cursor() as cursor:
+        cursor.execute(f"DO $$ BEGIN RAISE EXCEPTION USING ERRCODE = '{condition}'; END $$")
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("condition", ["lock_not_available", "deadlock_detected"])
+def test_a_lock_failure_is_inventory_busy_after_a_complete_rollback(condition, caplog):
+    """SQLSTATE 55P03 (lock_timeout) and 40P01 (deadlock): retryable, nothing written."""
+    unit = create_available_unit()
+    before = stored_rows()
+
+    with pytest.raises(InventoryBusyError) as caught, inventory_transaction(at(NOON)) as tx:
+        transition_unit(tx, unit.unit_id, "available", "discarded", "manual_discard")
+        raise_sqlstate(condition)
+
+    assert caught.value.code == "INVENTORY_BUSY"
+    assert stored_rows() == before
+    # A deadlock means a writer outside the protocol: logged (plan section 7).
+    assert ("deadlock" in caplog.text) == (condition == "deadlock_detected")
+
+
+@pytest.mark.django_db
+def test_other_operational_errors_are_not_inventory_busy():
+    with pytest.raises(OperationalError) as caught, inventory_transaction(at(NOON)):
+        raise_sqlstate("query_canceled")
+    assert not isinstance(caught.value, InventoryBusyError)
 
 
 @pytest.mark.django_db
