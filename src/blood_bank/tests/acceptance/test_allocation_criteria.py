@@ -1,4 +1,4 @@
-"""CA1, CA2, CA3 and CA6 through the allocation service, with the original acceptance examples.
+"""CA1, CA2, CA3, CA5 and CA6 through the allocation service, with the original acceptance examples.
 
 Each example's stock is stored as available red cell units registered before the request, which
 is evaluated at 10:00 in Santiago on the reference date. The examples give expiry dates but not
@@ -15,7 +15,7 @@ from blood_bank.models import BloodUnit, BloodUnitEvent, Reservation
 from blood_bank.services.allocation import BloodRequestInput, allocate
 from blood_bank.tests.acceptance.examples import StockUnit, load_acceptance_examples
 from blood_bank.tests.builders import create_available_unit, create_facility
-from blood_bank.tests.integrity import assert_invariants
+from blood_bank.tests.integrity import assert_invariants, stored_rows
 
 pytestmark = pytest.mark.django_db
 
@@ -33,10 +33,10 @@ def stock(units: tuple[StockUnit, ...]) -> None:
         )
 
 
-def request_one_unit(request_id: str, recipient: str, fake_clock):
+def one_unit_request(request_id: str, recipient: str) -> BloodRequestInput:
     """CA assumption: each request asks for one red cell unit."""
     facility = create_facility()
-    request = BloodRequestInput(
+    return BloodRequestInput(
         request_id=request_id,
         facility_id=facility.deis_code,
         patient_id="PAC-501",
@@ -45,7 +45,10 @@ def request_one_unit(request_id: str, recipient: str, fake_clock):
         component=Component.RED_CELLS,
         requested_quantity=1,
     )
-    return allocate(request, fake_clock)
+
+
+def request_one_unit(request_id: str, recipient: str, fake_clock):
+    return allocate(one_unit_request(request_id, recipient), fake_clock).request
 
 
 def reserved_unit_ids(request_id: str) -> list[str]:
@@ -132,4 +135,37 @@ def test_ca6_an_expired_unit_is_not_reserved_and_stays_discarded_after_the_rejec
         "discarded",
         stored.processed_at,
     )
+    assert_invariants()
+
+
+def test_ca5_a_request_sent_twice_reserves_one_unit(fake_clock):
+    """Two compatible units and a one-unit request, so a second evaluation would find stock: the
+    retry must take none (the plan's observation on CA5). Any group works, per the adapter."""
+    example = EXAMPLES.ca5
+    stock(
+        (
+            StockUnit("U-CA5-1", "O+", date(2026, 12, 20)),
+            StockUnit("U-CA5-2", "O+", date(2026, 12, 21)),
+        )
+    )
+    request = one_unit_request(example.request_id, "O+")
+
+    first = allocate(request, fake_clock)
+    after_first = stored_rows()
+    results = [first]
+    for _ in range(example.submissions - 1):
+        # The dataset's retries arrive two minutes later.
+        fake_clock.advance(timedelta(minutes=2))
+        results.append(allocate(request, fake_clock))
+
+    assert example.request_id == "REQ-9001"
+    assert [result.replayed for result in results] == [False] + [True] * (example.submissions - 1)
+    assert Reservation.objects.count() == example.expected_reservations == 1
+    reservation = Reservation.objects.get()
+    assert all([r.pk for r, _ in result.reservations] == [reservation.pk] for result in results)
+    assert {result.request.pk for result in results} == {example.request_id}
+    assert BloodUnit.objects.filter(status="available").count() == 1
+    # One request, one reservation, the same events, the original timestamps.
+    assert stored_rows() == after_first
+    assert reservation.created_at == first.request.processed_at
     assert_invariants()

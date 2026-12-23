@@ -30,7 +30,6 @@ from blood_bank.tests.builders import (
     AT,
     create_available_unit,
     create_event,
-    create_facility,
     create_request,
     create_reserved_unit,
     create_unit,
@@ -41,11 +40,6 @@ pytestmark = pytest.mark.django_db
 
 # The fake_clock fixture starts at 10:00 in Santiago (UTC-3) on 16-12.
 PROCESSED_AT = datetime(2026, 12, 16, 13, 0, tzinfo=UTC)
-
-
-@pytest.fixture
-def facility():
-    return create_facility()
 
 
 def new_request(facility, **fields) -> BloodRequestInput:
@@ -92,7 +86,8 @@ def test_5_a_fulfilled_request_reserves_its_units_in_priority_order(facility, fa
     requested_at = PROCESSED_AT - timedelta(minutes=2)
     request = new_request(facility, requested_quantity=2, requested_at=requested_at)
 
-    stored = allocate(request, fake_clock)
+    result = allocate(request, fake_clock)
+    stored = result.request
 
     # O+ receives O+ (identical, earliest expiry first) and O- (last resort); A+ is incompatible
     # and platelets are not red cells: 3 compatible units, the two O+ reserved.
@@ -103,6 +98,11 @@ def test_5_a_fulfilled_request_reserves_its_units_in_priority_order(facility, fa
     assert (stored.requested_at, stored.processed_at) == (requested_at, PROCESSED_AT)
     assert stored.fingerprint == request_fingerprint(request)
     assert reserved_unit_ids("REQ-S1") == ["S-2", "S-1"]
+    assert (result.replayed, result.at) == (False, PROCESSED_AT)
+    assert [(r.unit_id, status) for r, status in result.reservations] == [
+        ("S-2", "active"),
+        ("S-1", "active"),
+    ]
     assert set(Reservation.objects.values_list("origin", "status", "created_at", "expires_at")) == {
         ("request", "active", PROCESSED_AT, PROCESSED_AT + timedelta(hours=24))
     }
@@ -122,7 +122,7 @@ def test_5_a_fulfilled_request_reserves_its_units_in_priority_order(facility, fa
 def test_requested_at_defaults_to_the_processing_instant(facility, fake_clock):
     red_cells("S-1", "O+", date(2026, 12, 20))
 
-    stored = allocate(new_request(facility), fake_clock)
+    stored = allocate(new_request(facility), fake_clock).request
 
     assert stored.requested_at == stored.processed_at == PROCESSED_AT
 
@@ -134,7 +134,7 @@ def test_a_request_is_evaluated_when_processed_not_when_requested(facility, fake
     requested_at = datetime(2026, 12, 17, 2, 59, 59, tzinfo=UTC)
     fake_clock.current = datetime(2026, 12, 17, 3, 0, 1, tzinfo=UTC)
 
-    stored = allocate(new_request(facility, requested_at=requested_at), fake_clock)
+    stored = allocate(new_request(facility, requested_at=requested_at), fake_clock).request
 
     assert (stored.outcome, stored.rejection_reason) == ("rejected", "no_compatible_units")
     assert (stored.requested_at, stored.processed_at) == (requested_at, fake_clock.current)
@@ -149,7 +149,7 @@ def test_14_insufficient_stock_reserves_nothing_and_keeps_the_mandatory_discards
     red_cells("S-2", "O+", date(2026, 12, 16))
     red_cells("S-3", "O-", date(2026, 12, 18))
 
-    stored = allocate(new_request(facility, requested_quantity=3), fake_clock)
+    stored = allocate(new_request(facility, requested_quantity=3), fake_clock).request
 
     # S-2 expires today: discarded. S-1 and S-3 are the 2 compatible units left, fewer than 3.
     assert stored.outcome == "rejected"
@@ -191,7 +191,7 @@ def test_13_a_failure_reserving_the_third_unit_rolls_everything_back_and_a_retry
     assert stored_rows() == before
 
     monkeypatch.undo()
-    stored = allocate(request, fake_clock)
+    stored = allocate(request, fake_clock).request
     assert stored.outcome == "fulfilled"
     assert sorted(reserved_unit_ids("REQ-S1")) == ["S-1", "S-2", "S-3"]
     assert statuses("S-4") == {"S-4": "discarded"}

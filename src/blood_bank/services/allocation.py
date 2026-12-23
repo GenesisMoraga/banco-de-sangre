@@ -9,9 +9,14 @@ from typing import Final
 
 from blood_bank.domain.allocation import Allocation, CandidateUnit, select_units
 from blood_bank.domain.blood import BloodGroup, Component
-from blood_bank.domain.lifecycle import TransitionReason, UnitStatus
+from blood_bank.domain.lifecycle import (
+    ReservationStatus,
+    TransitionReason,
+    UnitStatus,
+    effective_reservation_status,
+)
 from blood_bank.errors import BusinessRuleViolation, ErrorCode
-from blood_bank.models import BloodRequest, BloodUnit, HealthcareFacility
+from blood_bank.models import BloodRequest, BloodUnit, HealthcareFacility, Reservation
 from blood_bank.services.inventory import (
     InventoryTransaction,
     apply_expirations,
@@ -46,6 +51,19 @@ class BloodRequestInput:
             raise ValueError("requested_at must be timezone-aware.")
 
 
+@dataclass(frozen=True)
+class AllocationResult:
+    """What allocate() answers: the stored request, never re-evaluated, and its reservations."""
+
+    request: BloodRequest
+    # True when request_id was already stored: nothing was evaluated or written.
+    replayed: bool
+    # The effective instant of this call, taken after the lock: the reference of the statuses.
+    at: datetime
+    # The request's reservations in priority order, each with its effective status at `at`.
+    reservations: tuple[tuple[Reservation, ReservationStatus], ...]
+
+
 def request_fingerprint(request: BloodRequestInput) -> str:
     """SHA-256 (hex) of the clinical payload: every field but request_id and requested_at.
 
@@ -68,18 +86,35 @@ def candidate_units() -> list[CandidateUnit]:
     ]
 
 
-def allocate(request: BloodRequestInput, now: Callable[[], datetime]) -> BloodRequest:
-    """Evaluate a new request and reserve its units, all or nothing, at the effective instant.
+def allocate(request: BloodRequestInput, now: Callable[[], datetime]) -> AllocationResult:
+    """Evaluate a request once (R6) and reserve its units, all or nothing, at the effective instant.
 
     The request must be valid (BusinessRuleViolation otherwise, nothing written). Inside one
-    inventory transaction: the pending expiries are persisted first (R5), the domain selects the
-    units (R3, R4), and the request is recorded with its original outcome; a fulfilled one
-    reserves every selected unit. A rejection is an outcome, committed with those discards. Any
-    technical error rolls everything back.
+    inventory transaction, after the lock, request_id is looked up first:
+    - stored with the same fingerprint: a replay. The original outcome and reservations are
+      returned with their effective statuses; nothing is evaluated or written, so the monotonic
+      guard never runs.
+    - stored with another fingerprint: REQUEST_ID_CONFLICT, nothing written.
+    - new: the pending expiries are persisted (R5), the domain selects the units (R3, R4), and
+      the request is recorded with its original outcome; a fulfilled one reserves every selected
+      unit. A rejection is an outcome, committed with those discards.
+    Any technical error rolls everything back, a primary key collision on request_id included:
+    under the protocol the lookup sees every stored request, so a collision means a writer
+    outside it.
     """
     _validate(request)
     fingerprint = request_fingerprint(request)
     with inventory_transaction(now) as tx:
+        # Under the lock, so a concurrent first evaluation of the same id is always seen.
+        stored = _find_request(request.request_id)
+        if stored is not None:
+            if stored.fingerprint != fingerprint:
+                raise BusinessRuleViolation(
+                    ErrorCode.REQUEST_ID_CONFLICT,
+                    f"Request {request.request_id} was already registered with another payload.",
+                    {"request_id": request.request_id},
+                )
+            return _result(tx, stored, replayed=True)
         apply_expirations(tx)
         allocation = select_units(
             request.recipient_blood_group, candidate_units(), request.requested_quantity, tx.today
@@ -94,7 +129,33 @@ def allocate(request: BloodRequestInput, now: Callable[[], datetime]) -> BloodRe
                 TransitionReason.RESERVED,
                 request=stored,
             )
-    return stored
+        return _result(tx, stored, replayed=False)
+
+
+def _find_request(request_id: str) -> BloodRequest | None:
+    return BloodRequest.objects.filter(pk=request_id).first()
+
+
+def _result(tx: InventoryTransaction, stored: BloodRequest, *, replayed: bool) -> AllocationResult:
+    reservations = stored.reservations.select_related("unit").order_by("id")
+    return AllocationResult(
+        request=stored,
+        replayed=replayed,
+        at=tx.at,
+        reservations=tuple(
+            (
+                reservation,
+                effective_reservation_status(
+                    ReservationStatus(reservation.status),
+                    reservation.unit.expires_on,
+                    reservation.expires_at,
+                    at=tx.at,
+                    today=tx.today,
+                ),
+            )
+            for reservation in reservations
+        ),
+    )
 
 
 def _validate(request: BloodRequestInput) -> None:
