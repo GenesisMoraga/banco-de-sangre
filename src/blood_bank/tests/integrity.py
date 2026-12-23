@@ -3,6 +3,7 @@
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator
 from typing import Final
+from zoneinfo import ZoneInfo
 
 import pytest
 from django.db import IntegrityError, transaction
@@ -23,6 +24,21 @@ CLOSING_REASONS: Final = {
     "expired": {"reservation_expired"},
     "unit_discarded": {"expired", "manual_discard"},
 }
+# Each change of a unit's status with the reasons that cause it (R2), written out here rather than
+# taken from the domain, so the check stays independent. None is the status before creation.
+EVENT_REASONS: Final = {
+    (None, "available"): {"donation_registered", "imported"},
+    (None, "reserved"): {"imported"},
+    (None, "transfused"): {"imported"},
+    (None, "discarded"): {"imported"},
+    ("available", "reserved"): {"reserved"},
+    ("reserved", "transfused"): {"transfused"},
+    ("reserved", "available"): {"reservation_expired"},
+    ("available", "discarded"): {"expired", "manual_discard"},
+    ("reserved", "discarded"): {"expired", "manual_discard"},
+}
+# Unit expiry uses the local date (R5).
+LOCAL_ZONE: Final = ZoneInfo("America/Santiago")
 
 
 def assert_violates(create: Callable[[], object], *constraints: str) -> None:
@@ -53,6 +69,7 @@ def assert_invariants() -> None:
         *_unit_violations(),
         *_reservation_violations(),
         *_history_violations(),
+        *_reason_violations(),
         *_event_order_violations(),
     ]
     assert not violations, "Invariant violations:\n" + "\n".join(violations)
@@ -131,6 +148,35 @@ def _history_violations() -> Iterator[str]:
             )
             yield f"{event.unit_id}: event {event.pk} starts from {event.from_status}, but {where}"
         previous[event.unit_id] = event
+
+
+def _reason_violations() -> Iterator[str]:
+    """Each event has a reason that causes its change, at an instant when it applies (R2, R5)."""
+    for event in BloodUnitEvent.objects.select_related("unit", "reservation"):
+        if event.reason not in EVENT_REASONS.get((event.from_status, event.to_status), ()):
+            yield (
+                f"event {event.pk}: {event.reason} does not change a unit from "
+                f"{event.from_status} to {event.to_status}"
+            )
+        # A creation records the status the unit has, expired or not.
+        elif event.from_status is not None and (problem := _timing_violation(event)):
+            yield f"event {event.pk} ({event.reason}): {problem}"
+
+
+def _timing_violation(event: BloodUnitEvent) -> str | None:
+    # An expired unit is discarded, whatever its hold (R5 takes precedence).
+    expired = event.occurred_at.astimezone(LOCAL_ZONE).date() >= event.unit.expires_on
+    if event.reason == "expired":
+        return None if expired else "the unit has not expired"
+    if expired:
+        return "the unit had expired"
+    if event.from_status != "reserved" or event.reservation is None:
+        return None
+    # Only the hold's end releases it; a transfusion or a manual discard needs it current (R2).
+    over = event.occurred_at >= event.reservation.expires_at
+    if over != (event.reason == "reservation_expired"):
+        return "the hold is over" if over else "the hold is not over"
+    return None
 
 
 def _event_order_violations() -> Iterator[str]:

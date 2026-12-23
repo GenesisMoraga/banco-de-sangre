@@ -4,7 +4,8 @@ The states are inserted directly; each invalid one breaks a single invariant on 
 one break implies another.
 """
 
-from datetime import UTC, datetime
+import re
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
@@ -24,10 +25,15 @@ T1 = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
 T2 = datetime(2026, 12, 16, 13, 0, tzinfo=UTC)
 HOLD_END = datetime(2026, 12, 17, 12, 0, tzinfo=UTC)
 AFTER_HOLD = datetime(2026, 12, 17, 13, 0, tzinfo=UTC)
+DECEMBER_16 = date(2026, 12, 16)
+DECEMBER_17 = date(2026, 12, 17)
+# Midnight of December 17 in Santiago.
+DECEMBER_17_STARTS = datetime(2026, 12, 17, 3, 0, tzinfo=UTC)
+MICROSECOND = timedelta(microseconds=1)
 
 
-def donated(status="available"):
-    unit = create_unit(status=status)
+def donated(status="available", **fields):
+    unit = create_unit(status=status, **fields)
     create_event(unit=unit, occurred_at=AT)
     return unit
 
@@ -72,8 +78,10 @@ def test_a_coherent_inventory_passes():
     released = reserve(donated(), status="expired", finished_at=HOLD_END)
     close(released, "available", "reservation_expired", at=HOLD_END)
 
-    discarded = reserve(donated("discarded"), status="unit_discarded", finished_at=T2)
-    close(discarded, "discarded", "expired")
+    # Discarded on its expiry date (R5), while still reserved.
+    expiring = donated("discarded", expires_on=DECEMBER_17)
+    discarded = reserve(expiring, status="unit_discarded", finished_at=DECEMBER_17_STARTS)
+    close(discarded, "discarded", "expired", at=DECEMBER_17_STARTS)
 
     legacy_unit = create_unit(status="reserved")
     legacy = create_reservation(unit=legacy_unit, origin="legacy_import", request=None)
@@ -84,7 +92,7 @@ def test_a_coherent_inventory_passes():
 
 def test_47_an_expired_historical_donation_passes():
     """Two events of the same instant: registered as available, then discarded as expired."""
-    unit = create_unit(status="discarded")
+    unit = create_unit(status="discarded", expires_on=DECEMBER_16)
     create_event(unit=unit, occurred_at=AT)
     create_event(
         unit=unit,
@@ -342,4 +350,88 @@ def test_h3_only_the_first_event_has_no_previous_status():
         "but the previous event leads to available"
     )
     with pytest.raises(AssertionError, match=message):
+        assert_invariants()
+
+
+# Each change, its reasons and when they apply (R2, R5): see EVENT_REASONS in integrity.py.
+
+
+def violation(event, text):
+    return re.escape(f"event {event.pk} ({event.reason}): {text}")
+
+
+def test_r2_a_donation_registers_an_available_unit_only():
+    unit = create_unit(status="discarded")
+    event = create_event(unit=unit, to_status="discarded")
+    message = f"event {event.pk}: donation_registered does not change a unit from None to discarded"
+    with pytest.raises(AssertionError, match=re.escape(message)):
+        assert_invariants()
+
+
+@pytest.mark.parametrize("reason", ["reserved", "transfused", "reservation_expired"])
+def test_r2_each_change_has_a_reason_that_causes_it(reason):
+    unit = donated("discarded")
+    event = close_unreserved(unit, "discarded", reason, T1)
+    message = f"event {event.pk}: {reason} does not change a unit from available to discarded"
+    with pytest.raises(AssertionError, match=re.escape(message)):
+        assert_invariants()
+
+
+def close_unreserved(unit, to_status, reason, at):
+    return create_event(
+        unit=unit, from_status="available", to_status=to_status, reason=reason, occurred_at=at
+    )
+
+
+@pytest.mark.parametrize("expires_on, expired", [(DECEMBER_17, False), (DECEMBER_16, True)])
+def test_r5_a_unit_is_discarded_as_expired_from_its_expiry_date_on(expires_on, expired):
+    unit = donated("discarded", expires_on=expires_on)
+    event = close_unreserved(unit, "discarded", "expired", T1)
+    if expired:
+        assert_invariants()
+    else:
+        with pytest.raises(AssertionError, match=violation(event, "the unit has not expired")):
+            assert_invariants()
+
+
+def test_r5_the_expiry_date_starts_at_local_midnight():
+    unit = donated("discarded", expires_on=DECEMBER_17)
+    close_unreserved(unit, "discarded", "expired", DECEMBER_17_STARTS)
+    assert_invariants()
+
+    late = donated("discarded", expires_on=DECEMBER_17)
+    event = close_unreserved(late, "discarded", "expired", DECEMBER_17_STARTS - MICROSECOND)
+    with pytest.raises(AssertionError, match=violation(event, "the unit has not expired")):
+        assert_invariants()
+
+
+def test_r5_an_expired_unit_is_not_discarded_by_hand():
+    unit = donated("discarded", expires_on=DECEMBER_16)
+    event = close_unreserved(unit, "discarded", "manual_discard", T1)
+    with pytest.raises(AssertionError, match=violation(event, "the unit had expired")):
+        assert_invariants()
+
+
+def test_r5_an_expired_unit_is_not_reserved():
+    unit = donated("reserved", expires_on=DECEMBER_16)
+    reserve(unit)
+    event = unit.events.get(reason="reserved")
+    with pytest.raises(AssertionError, match=violation(event, "the unit had expired")):
+        assert_invariants()
+
+
+@pytest.mark.parametrize(
+    "to_status, reason, status, at, problem",
+    [
+        ("available", "reservation_expired", "expired", HOLD_END - MICROSECOND, "is not over"),
+        ("transfused", "transfused", "transfused", HOLD_END, "is over"),
+        ("discarded", "manual_discard", "unit_discarded", HOLD_END, "is over"),
+    ],
+)
+def test_r2_a_hold_is_released_once_it_is_over_and_used_only_before(
+    to_status, reason, status, at, problem
+):
+    reservation = reserve(donated(to_status), status=status, finished_at=at)
+    event = close(reservation, to_status, reason, at=at)
+    with pytest.raises(AssertionError, match=violation(event, f"the hold {problem}")):
         assert_invariants()
