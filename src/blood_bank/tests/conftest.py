@@ -4,7 +4,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from rest_framework.test import APIClient
 
+from blood_bank import clock
 from blood_bank.tests.builders import create_facility
 
 
@@ -30,3 +32,15 @@ def fake_clock() -> FakeClock:
 @pytest.fixture
 def facility():
     return create_facility()
+
+
+@pytest.fixture
+def api_client() -> APIClient:
+    return APIClient()
+
+
+@pytest.fixture
+def api_clock(monkeypatch, fake_clock) -> FakeClock:
+    """The clock the API reads (blood_bank.clock.now), controlled by the test."""
+    monkeypatch.setattr(clock, "now", fake_clock)
+    return fake_clock

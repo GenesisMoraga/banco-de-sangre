@@ -58,12 +58,21 @@ ALLOWED_HOSTS = [
 
 INSTALLED_APPS = [
     "rest_framework",
+    "drf_spectacular",
     "blood_bank",
 ]
 
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
     "django.middleware.common.CommonMiddleware",
+]
+
+# Only for the Swagger UI page of drf-spectacular: the API itself renders JSON only.
+TEMPLATES = [
+    {
+        "BACKEND": "django.template.backends.django.DjangoTemplates",
+        "APP_DIRS": True,
+    }
 ]
 
 ROOT_URLCONF = "config.urls"
@@ -84,9 +93,41 @@ USE_TZ = True
 
 # Authentication is out of scope for this challenge. JSON only: the browsable API would need
 # templates and a user interface is out of scope too (Swagger UI brings its own renderer).
+# Views never open a transaction (no ATOMIC_REQUESTS): each service owns its own, so the
+# inventory lock lasts only for the service call and a read sets its own snapshot.
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": [],
     "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.AllowAny"],
     "UNAUTHENTICATED_USER": None,
     "DEFAULT_RENDERER_CLASSES": ["rest_framework.renderers.JSONRenderer"],
+    "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
+    "EXCEPTION_HANDLER": "blood_bank.api.errors.exception_handler",
+}
+
+SPECTACULAR_SETTINGS = {
+    "TITLE": "Banco de sangre",
+    "DESCRIPTION": (
+        "Inventario de un banco de sangre ficticio: donaciones, solicitudes con reserva de "
+        "glóbulos rojos, transfusiones, bajas, alertas y convocatoria de donantes. Todos los "
+        "datos son ficticios. Los estados que informa la API son los efectivos en el instante "
+        "de la operación (`as_of`). Los errores tienen siempre la forma "
+        '`{"error": {"code", "message", "details"}}`; el código es el contrato.\n\n'
+        "Los ejemplos siguen una misma secuencia sobre el dataset original recién importado "
+        "(16-12-2026 a las 08:00), desde las 16:00 de ese día y en el orden de las operaciones: "
+        "donación, solicitud, reintento, solicitud sin stock, consultas, transfusión y baja. Con "
+        "otra hora, o después de otras operaciones, las unidades elegidas, los identificadores y "
+        "los instantes pueden cambiar."
+    ),
+    "VERSION": "1.0.0",
+    "SERVE_INCLUDE_SCHEMA": False,
+    # One schema name per domain enum, whatever the field that uses it.
+    "ENUM_NAME_OVERRIDES": {
+        "BloodGroupEnum": "blood_bank.api.openapi.BLOOD_GROUPS",
+        "ComponentEnum": "blood_bank.api.openapi.COMPONENTS",
+        "UnitStatusEnum": "blood_bank.api.openapi.UNIT_STATUSES",
+        "ReservationStatusEnum": "blood_bank.api.openapi.RESERVATION_STATUSES",
+    },
+    # Swagger UI comes from the CDN, pinned to its major version, so no static files are served.
+    "SWAGGER_UI_DIST": "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5",
+    "SWAGGER_UI_FAVICON_HREF": "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/favicon-32x32.png",
 }
