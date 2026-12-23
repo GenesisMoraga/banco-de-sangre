@@ -42,7 +42,15 @@ make help    # lista los comandos disponibles
 | `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` | Credenciales de PostgreSQL. Compose las entrega desde una misma fuente a la base, a la API y al contenedor de herramientas (más `POSTGRES_HOST=db`). Se pasan como variables separadas, sin codificación URL. |
 | `DATABASE_URL` | Opcional y solo para la API. URL completa de PostgreSQL (por ejemplo, Neon); tiene prioridad sobre las variables `POSTGRES_*`. Los caracteres reservados deben ir codificados (`%XX`). `make test` y las herramientas la ignoran y usan siempre el PostgreSQL local. |
 
-La aplicación solo funciona con PostgreSQL: sin la configuración de la base no arranca, rechaza URLs de otros motores y no existe un respaldo en SQLite. Por ahora la API no expone endpoints. El puerto 8000 se publica solo en `127.0.0.1`, porque la API no tiene autenticación.
+La aplicación solo funciona con PostgreSQL: sin la configuración de la base no arranca, rechaza URLs de otros motores y no existe un respaldo en SQLite. El puerto 8000 se publica solo en `127.0.0.1`, porque la API no tiene autenticación.
+
+### API y documentación
+
+La API vive bajo `http://localhost:8000/api/`. Swagger UI está en [`/api/docs/`](http://localhost:8000/api/docs/) y el esquema OpenAPI 3, en [`/api/schema/`](http://localhost:8000/api/schema/).
+
+- **La API responde antes de tener inventario.** `make up` termina cuando el healthcheck de `api` recibe 200 en `/api/docs/`. Eso confirma que Gunicorn y Django atienden HTTP, pero no consulta la base de datos. Las tablas y el dataset los carga `bootstrap`, y hasta entonces los endpoints del inventario responden 500 `INTERNAL_ERROR`. Para cargarlos: `docker compose exec api python src/manage.py bootstrap`. Repetirlo no cambia nada.
+- **Swagger UI necesita acceso a internet.** La página carga sus archivos desde el CDN jsDelivr (`swagger-ui-dist@5`), así que sin ese acceso no se muestra. La API y el esquema `/api/schema/` no dependen del CDN.
+- **Los ejemplos de Swagger** siguen una secuencia sobre el dataset recién importado, el 16-12-2026 desde las 16:00 (la descripción del esquema lo detalla). Con el reloj real, o después de otras operaciones, la API puede elegir otras unidades y los instantes cambian.
 
 La integración continua (GitHub Actions) ejecuta `make lint`, `make test` y `make up` (construye la imagen de la aplicación y espera a que responda HTTP) en cada push a `main` y en cada pull request.
 

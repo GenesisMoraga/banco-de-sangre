@@ -42,7 +42,7 @@ Modular Django monolith with a single app, `src/blood_bank/`:
 - `api/`: thin serializers and views (validation and HTTP mapping only).
 - `integrations/`: adapters from the original files to internal types; centralized mappings.
 - `management/commands/`: reuse the same services as the API.
-- `clock.py`: the only source of current time. Django admin is read-only.
+- `clock.py`: the only source of current time. No Django admin: no user interface in scope.
 
 Not allowed: business logic in signals, generic repositories, DI containers, additional
 architectural frameworks, task queues, database triggers.
