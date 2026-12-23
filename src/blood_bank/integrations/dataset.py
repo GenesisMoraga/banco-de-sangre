@@ -4,8 +4,9 @@ types. Nothing is written here, and an invalid record stops the reading with a D
 
 import csv
 import io
+import json
 import re
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import date
@@ -20,6 +21,7 @@ from blood_bank.models import CODE_LENGTH, ID_LENGTH, NAME_LENGTH
 UNITS_FILE: Final = "unidades.csv"
 DONORS_FILE: Final = "donantes.csv"
 FACILITIES_FILE: Final = "establecimientos.csv"
+THRESHOLDS_FILE: Final = "umbrales.json"
 
 _UNIT_COLUMNS: Final = ("unidad_id", "grupo", "componente", "fecha_extraccion", "estado")
 _DONOR_COLUMNS: Final = ("donante_id", "grupo", "fecha_ultima_donacion", "diferido")
@@ -31,6 +33,9 @@ _FACILITY_COLUMNS: Final = (
     "servicio_salud_codigo",
 )
 _CODE_LIST_COLUMNS: Final = ("Código", "Valor")
+_THRESHOLDS_COMPONENT: Final = "componente"
+_STOCK_THRESHOLDS: Final = "umbral_stock_disponible_por_grupo"
+_EXPIRY_ALERT_DAYS: Final = "alerta_vencimiento_dias"
 # The files' date format (LEEME.txt): date.fromisoformat alone also accepts other ISO forms.
 _DATE: Final = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
@@ -88,6 +93,16 @@ class Dataset:
 
 
 @dataclass(frozen=True)
+class Thresholds:
+    """The configurable thresholds of R7, as umbrales.json gives them."""
+
+    # Red cell units available per group under which the group is in low stock.
+    stock_by_group: Mapping[BloodGroup, int]
+    # Days before its expiry date from which a unit of each component is about to expire.
+    expiry_alert_days: Mapping[Component, int]
+
+
+@dataclass(frozen=True)
 class _Row:
     """One record of a file, with the line it ends on; its values are still the file's text."""
 
@@ -131,6 +146,59 @@ def read_dataset(directory: Path) -> Dataset:
         facilities=_read(directory / FACILITIES_FILE, _FACILITY_COLUMNS, "codigo_deis", _facility),
         units=_read(directory / UNITS_FILE, _UNIT_COLUMNS, "unidad_id", _unit),
     )
+
+
+def read_thresholds(path: Path) -> Thresholds:
+    """Read and validate the R7 thresholds: the red cell stock threshold of every group and the
+    expiry alert days of every component, each a whole number from 0 up. The rules that use
+    them live in the domain."""
+    file = path.name
+    try:
+        data = json.loads(_decode(path))
+    except json.JSONDecodeError as error:
+        raise DatasetError(file, f"invalid JSON ({error.msg})", line=error.lineno) from error
+    if not isinstance(data, dict):
+        raise DatasetError(file, "expected a JSON object")
+    _check_keys(file, None, data, (_THRESHOLDS_COMPONENT, _STOCK_THRESHOLDS, _EXPIRY_ALERT_DAYS))
+    component = data[_THRESHOLDS_COMPONENT]
+    # R7 counts the stock of red cells only.
+    if not isinstance(component, str) or COMPONENTS.get(component) != Component.RED_CELLS:
+        raise DatasetError(
+            file,
+            f"unknown value {component!r}, the stock thresholds are for red cells",
+            field=_THRESHOLDS_COMPONENT,
+        )
+    return Thresholds(
+        stock_by_group=_counts(file, _STOCK_THRESHOLDS, data[_STOCK_THRESHOLDS], BLOOD_GROUPS),
+        expiry_alert_days=_counts(file, _EXPIRY_ALERT_DAYS, data[_EXPIRY_ALERT_DAYS], COMPONENTS),
+    )
+
+
+def _counts[T](file: str, field: str, value: object, mapping: Mapping[str, T]) -> dict[T, int]:
+    """A JSON object with exactly the keys of mapping, each a whole number from 0 up."""
+    if not isinstance(value, dict):
+        raise DatasetError(file, f"expected a JSON object, found {value!r}", field=field)
+    _check_keys(file, field, value, mapping)
+    counts = {}
+    for key, count in value.items():
+        # bool is an int in Python, never a count here.
+        if type(count) is not int or count < 0:
+            raise DatasetError(
+                file,
+                f"invalid value {count!r}, expected a whole number from 0 up",
+                field=f"{field}.{key}",
+            )
+        counts[mapping[key]] = count
+    return counts
+
+
+def _check_keys(file: str, parent: str | None, found: dict, expected: Collection[str]) -> None:
+    """found has exactly the expected keys; an error names the first one missing or unexpected."""
+    problems = [(key, "missing") for key in expected if key not in found]
+    problems += [(key, "unexpected key") for key in found if key not in expected]
+    if problems:
+        key, problem = problems[0]
+        raise DatasetError(file, problem, field=key if parent is None else f"{parent}.{key}")
 
 
 def read_code_list(path: Path) -> dict[str, str]:
