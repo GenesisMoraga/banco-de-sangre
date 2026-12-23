@@ -1,5 +1,6 @@
 """The inventory transaction protocol, the monotonic timeline and unit transitions (plan 4-7)."""
 
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 
 import pytest
@@ -27,6 +28,11 @@ from blood_bank.tests.integrity import assert_invariants, stored_rows
 
 # 10:00 in Santiago (UTC-3 in December) on the dataset reference date.
 NOON = datetime(2026, 12, 16, 13, 0, tzinfo=UTC)
+# A reservation made at AT (08:00 on 16-12) holds its unit until HOLD_END.
+HOLD_END = AT + timedelta(hours=24)
+# 00:00 on 17-12 in Santiago: a unit that expires on 17-12 is expired from then on.
+DECEMBER_17 = datetime(2026, 12, 17, 3, 0, tzinfo=UTC)
+MICROSECOND = timedelta(microseconds=1)
 
 
 class Boom(Exception):
@@ -99,7 +105,21 @@ def test_a_transaction_object_cannot_write_after_its_block():
     before = stored_rows()
 
     with pytest.raises(RuntimeError):
-        transition_unit(tx, unit.unit_id, "available", "discarded", "expired")
+        transition_unit(tx, unit.unit_id, "available", "discarded", "manual_discard")
+    assert stored_rows() == before
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_copy_of_the_transaction_object_cannot_write_outside_a_transaction():
+    """A copy is open again, but outside atomic() its writes would commit one by one. Not a proof
+    that the inventory lock is held: only that a transaction is."""
+    unit = create_available_unit()
+    with inventory_transaction(at(NOON)) as tx:
+        pass
+    before = stored_rows()
+
+    with pytest.raises(RuntimeError):
+        transition_unit(replace(tx), unit.unit_id, "available", "discarded", "manual_discard")
     assert stored_rows() == before
 
 
@@ -115,7 +135,7 @@ def test_a_write_before_the_latest_recorded_instant_fails_with_clock_regression(
 
     with pytest.raises(ClockRegressionError) as caught:
         with inventory_transaction(at(NOON - timedelta(microseconds=1))) as tx:
-            transition_unit(tx, unit.unit_id, "available", "discarded", "expired")
+            transition_unit(tx, unit.unit_id, "available", "discarded", "manual_discard")
     assert (caught.value.code, caught.value.latest) == ("CLOCK_REGRESSION", NOON)
     assert stored_rows() == before
 
@@ -126,14 +146,15 @@ def test_a_write_at_the_latest_recorded_instant_is_allowed():
     create_available_unit(created_at=NOON)
 
     with inventory_transaction(at(NOON)) as tx:
-        transition_unit(tx, unit.unit_id, "available", "discarded", "expired")
+        transition_unit(tx, unit.unit_id, "available", "discarded", "manual_discard")
     assert BloodUnit.objects.get(pk=unit.pk).status == "discarded"
     assert_invariants()
 
 
 @pytest.mark.django_db
 def test_r2_a_transition_changes_the_unit_and_records_its_event_at_the_transaction_instant():
-    unit = create_available_unit()
+    # Expires on 16-12: expired at NOON.
+    unit = create_available_unit(expires_on=date(2026, 12, 16))
 
     with inventory_transaction(at(NOON)) as tx:
         event = transition_unit(tx, unit.unit_id, "available", "discarded", "expired")
@@ -183,28 +204,27 @@ def test_r2_reserving_opens_a_24_hour_reservation_for_the_request():
 @pytest.mark.django_db
 @pytest.mark.parametrize("origin", ["request", "legacy_import"])
 @pytest.mark.parametrize(
-    ("to_status", "reason", "closed_as"),
+    ("to_status", "reason", "closed_as", "when", "expires_on"),
     [
-        ("transfused", "transfused", "transfused"),
-        ("available", "reservation_expired", "expired"),
-        ("discarded", "expired", "unit_discarded"),
-        ("discarded", "manual_discard", "unit_discarded"),
+        ("transfused", "transfused", "transfused", NOON, date(2027, 1, 12)),
+        ("available", "reservation_expired", "expired", HOLD_END, date(2027, 1, 12)),
+        ("discarded", "expired", "unit_discarded", DECEMBER_17, date(2026, 12, 17)),
+        ("discarded", "manual_discard", "unit_discarded", NOON, date(2027, 1, 12)),
     ],
 )
 def test_r2_leaving_reserved_closes_the_reservation_at_the_transaction_instant(
-    origin, to_status, reason, closed_as
+    origin, to_status, reason, closed_as, when, expires_on
 ):
-    reservation = create_reserved_unit(origin=origin)
+    reservation = create_reserved_unit(origin=origin, expires_on=expires_on)
 
-    with inventory_transaction(at(NOON)) as tx:
+    with inventory_transaction(at(when)) as tx:
         event = transition_unit(tx, reservation.unit_id, "reserved", to_status, reason)
 
+    # The returned event carries the reservation as it was closed, before any new query.
+    returned = (event.reservation.status, event.reservation.finished_at)
     closed = Reservation.objects.get(pk=reservation.pk)
-    assert (closed.status, closed.finished_at, closed.expires_at) == (
-        closed_as,
-        NOON,
-        reservation.expires_at,
-    )
+    assert returned == (closed.status, closed.finished_at) == (closed_as, when)
+    assert closed.expires_at == reservation.expires_at
     stored = BloodUnitEvent.objects.get(pk=event.pk)
     assert (stored.reservation_id, stored.request_id) == (reservation.pk, reservation.request_id)
     assert BloodUnit.objects.get(pk=reservation.unit_id).status == to_status
@@ -251,11 +271,12 @@ def test_a_reserved_unit_without_its_active_reservation_is_not_changed():
 @pytest.mark.parametrize("to_status", ["reserved", "discarded"])
 def test_only_a_reservation_takes_a_request(to_status):
     unit = create_available_unit()
-    request = None if to_status == "reserved" else create_request()
+    reserving = to_status == "reserved"
+    request, reason = (None, "reserved") if reserving else (create_request(), "manual_discard")
     before = stored_rows()
 
     with pytest.raises(ValueError), inventory_transaction(at(NOON)) as tx:
-        transition_unit(tx, unit.unit_id, "available", to_status, "reserved", request=request)
+        transition_unit(tx, unit.unit_id, "available", to_status, reason, request=request)
     assert stored_rows() == before
 
 
@@ -278,3 +299,113 @@ def test_12_a_failure_writing_the_event_rolls_the_transition_back(monkeypatch):
     monkeypatch.undo()
     assert stored_rows() == before
     assert BloodUnit.objects.get(pk=unit.pk).status == "available"
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("to_status", "reason", "expires_on", "when", "applies"),
+    [
+        ("transfused", "transfused", date(2026, 12, 20), HOLD_END - MICROSECOND, True),
+        pytest.param(
+            "transfused", "transfused", date(2026, 12, 20), HOLD_END, False, id="hold ended"
+        ),
+        pytest.param(
+            "transfused", "transfused", date(2026, 12, 17), DECEMBER_17, False, id="unit expired"
+        ),
+        pytest.param(
+            "available", "reservation_expired", date(2026, 12, 20), HOLD_END - MICROSECOND, False,
+            id="hold not ended",
+        ),
+        ("available", "reservation_expired", date(2026, 12, 20), HOLD_END, True),
+        pytest.param(
+            "available", "reservation_expired", date(2026, 12, 17), HOLD_END, False,
+            id="unit expired too: R5 first",
+        ),
+        pytest.param(
+            "discarded", "expired", date(2026, 12, 17), DECEMBER_17 - MICROSECOND, False,
+            id="unit not expired",
+        ),
+        ("discarded", "expired", date(2026, 12, 17), DECEMBER_17, True),
+        pytest.param(
+            "discarded", "manual_discard", date(2026, 12, 17), DECEMBER_17, False,
+            id="withdraw an expired unit",
+        ),
+    ],
+)  # fmt: skip
+def test_r2_r5_a_reserved_unit_changes_only_as_its_effective_status_allows(
+    to_status, reason, expires_on, when, applies
+):
+    """Codex review D1: the reservation is made at AT and holds the unit until HOLD_END."""
+    reservation = create_reserved_unit(expires_on=expires_on)
+    before = stored_rows()
+
+    if applies:
+        with inventory_transaction(at(when)) as tx:
+            transition_unit(tx, reservation.unit_id, "reserved", to_status, reason)
+        assert BloodUnit.objects.get(pk=reservation.unit_id).status == to_status
+        assert_invariants()
+    else:
+        with pytest.raises(InvalidTransitionError), inventory_transaction(at(when)) as tx:
+            transition_unit(tx, reservation.unit_id, "reserved", to_status, reason)
+        assert stored_rows() == before
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("to_status", "reason", "when", "applies"),
+    [
+        ("reserved", "reserved", DECEMBER_17 - MICROSECOND, True),
+        pytest.param("reserved", "reserved", DECEMBER_17, False, id="reserve an expired unit"),
+        ("discarded", "expired", DECEMBER_17, True),
+        pytest.param(
+            "discarded", "expired", DECEMBER_17 - MICROSECOND, False, id="unit not expired"
+        ),
+        ("discarded", "manual_discard", DECEMBER_17 - MICROSECOND, True),
+        pytest.param(
+            "discarded", "manual_discard", DECEMBER_17, False, id="withdraw an expired unit"
+        ),
+    ],
+)
+def test_r5_an_available_unit_changes_only_as_its_effective_status_allows(
+    to_status, reason, when, applies
+):
+    unit = create_available_unit(expires_on=date(2026, 12, 17))
+    request = None
+    if to_status == "reserved":
+        request = create_request(requested_at=when, processed_at=when)
+    before = stored_rows()
+
+    if applies:
+        with inventory_transaction(at(when)) as tx:
+            transition_unit(tx, unit.unit_id, "available", to_status, reason, request=request)
+        assert BloodUnit.objects.get(pk=unit.pk).status == to_status
+        assert_invariants()
+    else:
+        with pytest.raises(InvalidTransitionError), inventory_transaction(at(when)) as tx:
+            transition_unit(tx, unit.unit_id, "available", to_status, reason, request=request)
+        assert stored_rows() == before
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("from_status", "to_status", "reason"),
+    [
+        ("available", "discarded", "transfused"),
+        ("available", "discarded", "reservation_expired"),
+        ("available", "discarded", "imported"),
+        ("reserved", "available", "expired"),
+        ("reserved", "transfused", "manual_discard"),
+        ("reserved", "discarded", "donation_registered"),
+    ],
+)
+def test_r2_a_reason_that_does_not_cause_the_change_writes_nothing(from_status, to_status, reason):
+    """Codex review D2: the event log never records a change with another change's reason."""
+    if from_status == "reserved":
+        unit_id = create_reserved_unit().unit_id
+    else:
+        unit_id = create_available_unit().unit_id
+    before = stored_rows()
+
+    with pytest.raises(InvalidTransitionError), inventory_transaction(at(NOON)) as tx:
+        transition_unit(tx, unit_id, from_status, to_status, reason)
+    assert stored_rows() == before

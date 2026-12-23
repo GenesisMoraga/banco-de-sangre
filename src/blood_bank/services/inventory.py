@@ -4,6 +4,11 @@ the expiries that must be persisted (plan sections 4, 5 and 7).
 Every inventory write runs inside inventory_transaction() and receives its InventoryTransaction:
 the effective instant, read after the lock, shared by the domain rules and every timestamp the
 transaction writes. The lock is cooperative: it serializes the writers that follow this protocol.
+
+One use case opens one inventory transaction, and every helper it calls receives that same tx: a
+service never opens an inventory transaction inside another one, which would give one operation
+two instants and two monotonic checks. An outer atomic() that is not an inventory transaction (a
+test's, or a command's) is fine: see inventory_transaction().
 """
 
 from collections.abc import Callable, Iterator
@@ -17,12 +22,13 @@ from django.db.models import Max
 
 from blood_bank import clock
 from blood_bank.domain.lifecycle import (
+    EXPIRY_REASONS,
     RESERVATION_CLOSING_STATUS,
     ReservationStatus,
     TransitionReason,
     UnitStatus,
     effective_unit_status,
-    ensure_transition,
+    ensure_effective_transition,
     reservation_expires_at,
 )
 from blood_bank.errors import ErrorCode
@@ -38,13 +44,6 @@ from blood_bank.models import (
 # uses another key.
 INVENTORY_LOCK_KEY: Final = 1_002
 LOCK_TIMEOUT: Final = "5s"
-
-
-# The reason recorded for each status an expiry leads to: the unit's own (R5) or its hold's (R2).
-_EXPIRY_REASON: Final = {
-    UnitStatus.DISCARDED: TransitionReason.EXPIRED,
-    UnitStatus.AVAILABLE: TransitionReason.RESERVATION_EXPIRED,
-}
 
 
 class ClockRegressionError(Exception):
@@ -100,12 +99,12 @@ def inventory_transaction(now: Callable[[], datetime]) -> Iterator[InventoryTran
 def ensure_monotonic(tx: InventoryTransaction) -> None:
     """Called before every timestamped write (event, reservation or request).
 
-    tx must still be inside its block. The first call of a transaction checks that tx.at does not
-    precede the latest recorded instant, so a transaction that writes nothing never fails here;
-    equal instants are allowed. The instant is never adjusted: the clock must be fixed instead.
+    tx must still be inside its block and a transaction (see _ensure_usable). The first call of
+    a transaction checks that tx.at does not precede the latest recorded instant, so a
+    transaction that writes nothing never fails here; equal instants are allowed. The instant is
+    never adjusted: the clock must be fixed instead.
     """
-    if not tx._open:
-        raise RuntimeError("An InventoryTransaction is used only inside the block that created it.")
+    _ensure_usable(tx)
     if tx._timeline_checked:
         return
     # Reservation instants equal those of their events, so events and requests cover them all.
@@ -119,6 +118,15 @@ def ensure_monotonic(tx: InventoryTransaction) -> None:
     tx._timeline_checked = True
 
 
+def _ensure_usable(tx: InventoryTransaction) -> None:
+    if not tx._open:
+        raise RuntimeError("An InventoryTransaction is used only inside the block that created it.")
+    # Outside atomic() each write would commit on its own. This proves a transaction, not that it
+    # holds the inventory lock: that is the protocol of inventory_transaction().
+    if not connection.in_atomic_block:
+        raise RuntimeError("Inventory writes run inside a transaction.")
+
+
 def transition_unit(
     tx: InventoryTransaction,
     unit_id: str,
@@ -130,20 +138,44 @@ def transition_unit(
 ) -> BloodUnitEvent:
     """The only way a stored unit changes status (R2), with its event, in tx.
 
-    from_status is the status the caller read: the UPDATE applies only if the unit still has it.
+    from_status is the status the caller read. Before any write, the change must apply at tx.at:
+    the domain checks it against the unit's effective status (ensure_effective_transition), so a
+    caller cannot reserve or transfuse an expired unit, transfuse an ended hold, release a
+    current one or record an expiry that did not happen. Materializing the mandatory expiries
+    first (apply_expirations) and answering the business outcome are the use case's job.
+
     Reserving opens a 24-hour reservation for request; leaving reserved closes the active
-    reservation with the matching status. The event links both and takes tx.at, like the
-    reservation, so a failure anywhere rolls the whole transition back.
+    reservation with the matching status. The UPDATEs are conditional on the status read. The
+    event links both and takes tx.at, like the reservation, so a failure anywhere rolls the whole
+    transition back. Its checks (InvalidTransitionError, InventoryStateError, ValueError) run
+    before the first write.
     """
-    ensure_transition(from_status, to_status)
+    _ensure_usable(tx)
+    unit = BloodUnit.objects.filter(pk=unit_id).values("status", "expires_on").first()
+    if unit is None or unit["status"] != from_status:
+        raise InventoryStateError(f"Unit {unit_id} is not stored as {from_status}.")
+    held = None
+    if from_status == UnitStatus.RESERVED:
+        held = Reservation.objects.filter(unit_id=unit_id, status=ReservationStatus.ACTIVE).first()
+        if held is None:
+            raise InventoryStateError(f"Reserved unit {unit_id} has no active reservation.")
+    effective = effective_unit_status(
+        from_status,
+        unit["expires_on"],
+        held.expires_at if held else None,
+        at=tx.at,
+        today=tx.today,
+    )
+    ensure_effective_transition(from_status, to_status, reason, effective)
     if (to_status == UnitStatus.RESERVED) != (request is not None):
         raise ValueError("A transition takes a request when it reserves the unit, and only then.")
+
     ensure_monotonic(tx)
     if BloodUnit.objects.filter(pk=unit_id, status=from_status).update(status=to_status) != 1:
         raise InventoryStateError(f"Unit {unit_id} is not stored as {from_status}.")
     reservation = None
-    if from_status == UnitStatus.RESERVED:
-        reservation = _close_reservation(tx, unit_id, RESERVATION_CLOSING_STATUS[to_status])
+    if held is not None:
+        reservation = _close_reservation(tx, held, RESERVATION_CLOSING_STATUS[to_status])
         request_id = reservation.request_id
     elif to_status == UnitStatus.RESERVED:
         reservation = Reservation.objects.create(
@@ -169,20 +201,16 @@ def transition_unit(
 
 
 def _close_reservation(
-    tx: InventoryTransaction, unit_id: str, status: ReservationStatus
+    tx: InventoryTransaction, reservation: Reservation, status: ReservationStatus
 ) -> Reservation:
-    reservation = Reservation.objects.filter(
-        unit_id=unit_id, status=ReservationStatus.ACTIVE
-    ).first()
-    closed = (
-        reservation is not None
-        and Reservation.objects.filter(pk=reservation.pk, status=ReservationStatus.ACTIVE).update(
-            status=status, finished_at=tx.at
-        )
-        == 1
+    """Close an active reservation at tx.at; the instance returned matches the stored row."""
+    closed = Reservation.objects.filter(pk=reservation.pk, status=ReservationStatus.ACTIVE).update(
+        status=status, finished_at=tx.at
     )
-    if not closed:
-        raise InventoryStateError(f"Reserved unit {unit_id} has no active reservation.")
+    if closed != 1:
+        raise InventoryStateError(f"Reservation {reservation.pk} is no longer active.")
+    reservation.status = status
+    reservation.finished_at = tx.at
     return reservation
 
 
@@ -210,6 +238,6 @@ def apply_expirations(tx: InventoryTransaction) -> list[BloodUnitEvent]:
             status, expires_on, hold_ends.get(unit_id), at=tx.at, today=tx.today
         )
         if effective != status:
-            reason = _EXPIRY_REASON[effective]
+            reason = EXPIRY_REASONS[effective]
             events.append(transition_unit(tx, unit_id, status, effective, reason))
     return events
