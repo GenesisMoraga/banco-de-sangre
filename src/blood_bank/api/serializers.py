@@ -304,3 +304,40 @@ class ErrorSerializer(serializers.Serializer):
 
 class ErrorResponseSerializer(serializers.Serializer):
     error = ErrorSerializer()
+
+
+class GroupRecommendationSerializer(serializers.Serializer):
+    blood_group = _choices(BloodGroup, help_text="Grupo del receptor y de las unidades a pedir.")
+    requested_units = serializers.IntegerField(
+        help_text="Unidades pedidas para receptores del grupo en la ventana, cumplidas o no."
+    )
+    reserved_units = serializers.IntegerField(help_text="De ellas, las reservadas.")
+    weekly_demand = serializers.IntegerField(
+        help_text="requested_units / observed_days × 7, redondeado hacia arriba."
+    )
+    available_units = serializers.IntegerField(help_text="Disponibles ahora (estado efectivo).")
+    usable_units = serializers.IntegerField(
+        help_text="De las disponibles, las que siguen vigentes en horizon_end."
+    )
+    threshold = serializers.IntegerField(help_text="Umbral de stock del grupo (R7).")
+    in_low_stock_alert = serializers.BooleanField(source="in_alert")
+    recommended_units = serializers.IntegerField(
+        help_text="max(0, weekly_demand + threshold − usable_units)."
+    )
+
+
+class WeeklyRecommendationSerializer(serializers.Serializer):
+    as_of = serializers.DateTimeField(source="at")
+    history_start = serializers.DateField(help_text="Primer día local de la ventana de 28 días.")
+    history_end = serializers.DateField(help_text="Último día local de la ventana: hoy.")
+    horizon_end = serializers.DateField(help_text="Último día de la semana que se cubre.")
+    observed_days = serializers.IntegerField(
+        help_text=(
+            "Días calendario desde la primera solicitud de la ventana hasta hoy; los días sin "
+            "solicitudes cuentan como demanda cero. 0: sin historial."
+        )
+    )
+    requests = serializers.IntegerField(
+        help_text="Solicitudes registradas en la ventana (un reintento no es una nueva)."
+    )
+    groups = GroupRecommendationSerializer(many=True)

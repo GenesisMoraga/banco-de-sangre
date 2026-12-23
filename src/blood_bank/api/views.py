@@ -26,13 +26,20 @@ from blood_bank.api.serializers import (
     ReservationSerializer,
     UnitSerializer,
     UnitViewSerializer,
+    WeeklyRecommendationSerializer,
 )
 from blood_bank.domain.blood import BloodGroup
 from blood_bank.errors import ErrorCode
 from blood_bank.integrations.dataset import THRESHOLDS_FILE, Thresholds, read_thresholds
 from blood_bank.services.allocation import allocate
 from blood_bank.services.donations import register_donation
-from blood_bank.services.reporting import alerts, donor_call_list, request_view, unit_view
+from blood_bank.services.reporting import (
+    alerts,
+    donor_call_list,
+    request_view,
+    unit_view,
+    weekly_recommendation,
+)
 from blood_bank.services.reservations import discard_unit, transfuse
 
 E = ErrorCode
@@ -265,3 +272,31 @@ class DonorCallListView(APIView):
         group = query.validated_data["blood_group"]
         call_list = donor_call_list(group, clock.now, thresholds)
         return Response(DonorCallListSerializer(call_list).data)
+
+
+class WeeklyRecommendationView(APIView):
+    @extend_schema(
+        summary="Recomendación semanal de glóbulos rojos",
+        description=(
+            "Unidades a pedir por grupo para los próximos 7 días. Es una estimación determinista "
+            "y explicable, no un modelo predictivo:\n\n"
+            "- Demanda: las solicitudes registradas cuya hora `requested_at` cae en los últimos "
+            "28 días locales (hoy incluido), por grupo del receptor, cumplidas o rechazadas: una "
+            "rechazada es demanda que el stock no cubrió. Un reintento no suma: es la misma "
+            "solicitud. Se supone que cada grupo se cubre con su grupo idéntico.\n"
+            "- `weekly_demand` = techo(unidades pedidas / `observed_days` × 7), con "
+            "`observed_days` en días calendario desde la primera solicitud de la ventana.\n"
+            "- `recommended_units` = max(0, `weekly_demand` + umbral − `usable_units`), donde "
+            "`usable_units` son las disponibles que siguen vigentes al final de la semana.\n"
+            "- Sin historial (`observed_days` = 0) solo se repone hasta el umbral.\n\n"
+            "Limitación: el dataset trae un solo día de demanda (`observed_days` = 1), así que "
+            "la recomendación multiplica ese día por 7 y una sola solicitud grande la domina. "
+            "Estados efectivos en `as_of`; no escribe nada."
+        ),
+        responses={200: WeeklyRecommendationSerializer, **openapi.errors()},
+        examples=openapi.WEEKLY_EXAMPLES,
+    )
+    def get(self, request):
+        thresholds = _thresholds()
+        recommendation = weekly_recommendation(clock.now, thresholds)
+        return Response(WeeklyRecommendationSerializer(recommendation).data)

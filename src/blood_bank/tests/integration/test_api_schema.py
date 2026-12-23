@@ -14,6 +14,7 @@ OPERATIONS = {
     ("/api/units/{unit_id}/discard/", "post"),
     ("/api/alerts/", "get"),
     ("/api/donors/call-list/", "get"),
+    ("/api/replenishment/weekly/", "get"),
 }
 
 

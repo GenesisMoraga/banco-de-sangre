@@ -90,6 +90,11 @@ def test_d10_the_examples_run_as_documented_after_make_up(api_client, settings):
         200,
         examples.response("/api/alerts/", "get", 200, "Alertas"),
     )
+    weekly = api_client.get("/api/replenishment/weekly/")
+    assert (weekly.status_code, weekly.json()) == (
+        200,
+        examples.response("/api/replenishment/weekly/", "get", 200, "Semanal"),
+    )
     call_list = examples.response("/api/donors/call-list/", "get", 200, "Convocatoria")
     response = api_client.get("/api/donors/call-list/", {"blood_group": call_list["blood_group"]})
     assert (response.status_code, response.json()) == (200, call_list)

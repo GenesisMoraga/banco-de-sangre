@@ -10,16 +10,24 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, time, timedelta
 
 from django.db import connection, transaction
+from django.utils import timezone
 
 from blood_bank import clock
 from blood_bank.domain.alerts import is_expiring_soon, is_low_stock
-from blood_bank.domain.blood import BloodGroup, Component, days_until_expiration
+from blood_bank.domain.blood import BloodGroup, Component, days_until_expiration, is_expired
 from blood_bank.domain.donors import CandidateDonor
 from blood_bank.domain.donors import donor_call_list as call_order
 from blood_bank.domain.lifecycle import ReservationStatus, UnitStatus
+from blood_bank.domain.replenishment import (
+    HORIZON_DAYS,
+    history_start,
+    observed_days,
+    recommend_weekly_order,
+    weekly_demand,
+)
 from blood_bank.integrations.dataset import Thresholds
 from blood_bank.models import BloodRequest, BloodUnit, BloodUnitEvent, Donor, Reservation
 from blood_bank.services.allocation import effective_reservations
@@ -209,3 +217,104 @@ def _group_stocks(
         )
         for group in groups
     ]
+
+
+@dataclass(frozen=True)
+class GroupRecommendation:
+    """The weekly order of one red cell group (plan section 9). The demand is that of recipients
+    of the group, as if each were covered by its identical group."""
+
+    blood_group: BloodGroup
+    # Units requested for recipients of the group in the window, fulfilled or not: a rejected
+    # request is demand the stock could not meet. A retry is the same stored request, counted once.
+    requested_units: int
+    # Of those, the units reserved.
+    reserved_units: int
+    weekly_demand: int
+    # Effectively available now, and of those, the ones still valid at the end of the week.
+    available_units: int
+    usable_units: int
+    threshold: int
+    recommended_units: int
+
+    @property
+    def in_alert(self) -> bool:
+        return is_low_stock(self.available_units, self.threshold)
+
+
+@dataclass(frozen=True)
+class WeeklyRecommendation:
+    at: datetime
+    # The history window, local dates, both included.
+    history_start: date
+    history_end: date
+    # The last local day of the week covered; units expiring by then are not usable.
+    horizon_end: date
+    observed_days: int
+    # Stored requests in the window (a retry is not a new request).
+    requests: int
+    # The eight groups, in the order of BloodGroup.
+    groups: tuple[GroupRecommendation, ...]
+
+
+def weekly_recommendation(
+    now: Callable[[], datetime], thresholds: Thresholds
+) -> WeeklyRecommendation:
+    """The red cell units to order for the next 7 days, per group (plan section 9).
+
+    Demand: the stored requests whose requested_at falls on a local day of the window, by
+    recipient group. Stock: red cell units effectively available now that are still valid on the
+    last day of the week (R5). One snapshot, like every read; nothing is written.
+    """
+    with _read_at(now) as at:
+        today = clock.local_date(at)
+        start = history_start(today)
+        horizon_end = today + timedelta(days=HORIZON_DAYS)
+        zone = timezone.get_default_timezone()
+        # Local midnights, so the window follows the business dates of settings.TIME_ZONE.
+        requests = list(
+            BloodRequest.objects.filter(
+                requested_at__gte=datetime.combine(start, time.min, zone),
+                requested_at__lt=datetime.combine(today + timedelta(days=1), time.min, zone),
+            ).values_list(
+                "recipient_blood_group", "requested_quantity", "reserved_quantity", "requested_at"
+            )
+        )
+        units = list(live_units().filter(component=Component.RED_CELLS))
+    first_request_on = min((clock.local_date(row[3]) for row in requests), default=None)
+    days = observed_days(first_request_on, today)
+    requested: Counter[str] = Counter()
+    reserved: Counter[str] = Counter()
+    for recipient, quantity, reserved_quantity, _ in requests:
+        requested[recipient] += quantity
+        reserved[recipient] += reserved_quantity
+    available = [
+        unit for unit in units if effective_status(unit, at=at, today=today) == UnitStatus.AVAILABLE
+    ]
+    groups = []
+    for blood_group in BloodGroup:
+        group_units = [unit for unit in available if unit.blood_group == blood_group]
+        usable = sum(not is_expired(unit.expires_on, horizon_end) for unit in group_units)
+        demand = weekly_demand(requested[blood_group], days)
+        threshold = thresholds.stock_by_group[blood_group]
+        groups.append(
+            GroupRecommendation(
+                blood_group=blood_group,
+                requested_units=requested[blood_group],
+                reserved_units=reserved[blood_group],
+                weekly_demand=demand,
+                available_units=len(group_units),
+                usable_units=usable,
+                threshold=threshold,
+                recommended_units=recommend_weekly_order(demand, threshold, usable),
+            )
+        )
+    return WeeklyRecommendation(
+        at=at,
+        history_start=start,
+        history_end=today,
+        horizon_end=horizon_end,
+        observed_days=days,
+        requests=len(requests),
+        groups=tuple(groups),
+    )

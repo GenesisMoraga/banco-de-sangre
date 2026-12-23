@@ -422,6 +422,56 @@ CALL_LIST_EXAMPLES: Final = [
     )
 ]
 
+
+def _weekly(
+    group: str,
+    requested: int,
+    reserved: int,
+    demand: int,
+    available: int,
+    usable: int,
+    threshold: int,
+    recommended: int,
+) -> dict:
+    return {
+        "blood_group": group,
+        "requested_units": requested,
+        "reserved_units": reserved,
+        "weekly_demand": demand,
+        "available_units": available,
+        "usable_units": usable,
+        "threshold": threshold,
+        "in_low_stock_alert": available < threshold,
+        "recommended_units": recommended,
+    }
+
+
+WEEKLY_EXAMPLES: Final = [
+    success(
+        "Semanal",
+        "Un solo día de historial: la demanda del día por 7 (REQ-DEMO-2 pesa en A-)",
+        {
+            "as_of": "2026-12-16T16:00:00-03:00",
+            "history_start": "2026-11-19",
+            "history_end": "2026-12-16",
+            "horizon_end": "2026-12-23",
+            "observed_days": 1,
+            "requests": 37,
+            "groups": [
+                _weekly("O-", 5, 4, 35, 0, 0, 10, 45),
+                _weekly("O+", 12, 12, 84, 17, 17, 25, 92),
+                _weekly("A-", 32, 2, 224, 3, 3, 8, 229),
+                _weekly("A+", 21, 21, 147, 6, 6, 20, 161),
+                _weekly("B-", 8, 8, 56, 0, 0, 4, 60),
+                _weekly("B+", 5, 5, 35, 1, 1, 10, 44),
+                _weekly("AB-", 1, 1, 7, 0, 0, 2, 9),
+                _weekly("AB+", 5, 5, 35, 0, 0, 4, 39),
+            ],
+        },
+        200,
+    )
+]
+
 TRANSFUSION_EXAMPLES: Final = [
     success(
         "Transfundida",

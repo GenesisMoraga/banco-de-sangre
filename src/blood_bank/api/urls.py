@@ -20,6 +20,11 @@ urlpatterns = [
     path("units/<str:unit_id>/discard/", views.DiscardView.as_view(), name="discard"),
     path("alerts/", views.AlertsView.as_view(), name="alerts"),
     path("donors/call-list/", views.DonorCallListView.as_view(), name="donor-call-list"),
+    path(
+        "replenishment/weekly/",
+        views.WeeklyRecommendationView.as_view(),
+        name="weekly-recommendation",
+    ),
     path("schema/", SpectacularAPIView.as_view(), name="schema"),
     path("docs/", SpectacularSwaggerView.as_view(url_name="schema"), name="docs"),
 ]
