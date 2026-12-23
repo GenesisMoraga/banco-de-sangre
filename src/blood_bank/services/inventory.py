@@ -262,6 +262,16 @@ def apply_expirations(tx: InventoryTransaction) -> list[BloodUnitEvent]:
     return events
 
 
+def run_expirations(now: Callable[[], datetime]) -> list[BloodUnitEvent]:
+    """The maintenance use case: persist the expiries due at the effective instant.
+
+    Correctness never depends on it: every write persists the due expiries first and every read
+    applies them; this only makes the stored statuses converge.
+    """
+    with inventory_transaction(now) as tx:
+        return apply_expirations(tx)
+
+
 def live_units() -> QuerySet[BloodUnit]:
     """The units an expiry can still change (available or reserved), with their hold end."""
     return BloodUnit.objects.filter(
