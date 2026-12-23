@@ -141,12 +141,18 @@ authorization.
 
 <!-- Keep in sync with the Makefile. -->
 - `make help`: list the available targets (also the default goal).
-- `make up` / `make down`: start (waits until the API answers HTTP) or stop; `down` keeps data.
+- `make up` / `make down`: start (bootstrap --demo loads the dataset and replays its requests,
+  then the API and maintenance start; waits until the API answers HTTP) or stop; `down` keeps
+  data.
 - `make test`: full pytest suite on PostgreSQL; `ARGS` passes extra pytest arguments, e.g.
   `make test ARGS="src/blood_bank/tests/integration -q"`.
 - `make lint`: Ruff lint and format check, `uv lock --check`, Django system checks and
   `makemigrations blood_bank --check --dry-run`.
 - `make fmt`: apply Ruff formatting and safe fixes.
+- `make defense-demo`: the defense scenario (30 O- requested, 12 available) on the isolated test
+  database, printing the real HTTP answers.
+- `make reset-demo CONFIRM=yes`: destructive; erases the demo database and loads it again. Never
+  run it on the user's resources without explicit authorization.
 
 ## Definition of done
 
