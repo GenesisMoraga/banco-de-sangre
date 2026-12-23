@@ -21,18 +21,6 @@ class ReservationStatus(StrEnum):
     UNIT_DISCARDED = "unit_discarded"
 
 
-# R2: available -> reserved -> transfused; available or reserved -> discarded (expired or
-# withdrawn); an unused reservation returns the unit to available. Any other change is rejected.
-ALLOWED_TRANSITIONS: Final = {
-    UnitStatus.AVAILABLE: frozenset({UnitStatus.RESERVED, UnitStatus.DISCARDED}),
-    UnitStatus.RESERVED: frozenset(
-        {UnitStatus.TRANSFUSED, UnitStatus.AVAILABLE, UnitStatus.DISCARDED}
-    ),
-    UnitStatus.TRANSFUSED: frozenset(),
-    UnitStatus.DISCARDED: frozenset(),
-}
-
-
 class TransitionReason(StrEnum):
     """Why a unit changed status, as recorded in its event log."""
 
@@ -45,11 +33,40 @@ class TransitionReason(StrEnum):
     MANUAL_DISCARD = "manual_discard"
 
 
+# R2: each change of a stored unit's status and the reasons that may cause it: available ->
+# reserved -> transfused; available or reserved -> discarded (expired or withdrawn); an unused
+# reservation returns the unit to available. Creating a unit (donation_registered, imported) is
+# not a change: its event has no previous status.
+TRANSITION_REASONS: Final = {
+    (UnitStatus.AVAILABLE, UnitStatus.RESERVED): frozenset({TransitionReason.RESERVED}),
+    (UnitStatus.RESERVED, UnitStatus.TRANSFUSED): frozenset({TransitionReason.TRANSFUSED}),
+    (UnitStatus.RESERVED, UnitStatus.AVAILABLE): frozenset({TransitionReason.RESERVATION_EXPIRED}),
+    (UnitStatus.AVAILABLE, UnitStatus.DISCARDED): frozenset(
+        {TransitionReason.EXPIRED, TransitionReason.MANUAL_DISCARD}
+    ),
+    (UnitStatus.RESERVED, UnitStatus.DISCARDED): frozenset(
+        {TransitionReason.EXPIRED, TransitionReason.MANUAL_DISCARD}
+    ),
+}
+# Derived from TRANSITION_REASONS: any other change is rejected.
+ALLOWED_TRANSITIONS: Final = {
+    status: frozenset(target for current, target in TRANSITION_REASONS if current == status)
+    for status in UnitStatus
+}
+
+# The reason recorded for each change an expiry causes: R5 discards the unit, R2 ends its hold.
+EXPIRY_REASONS: Final = {
+    UnitStatus.DISCARDED: TransitionReason.EXPIRED,
+    UnitStatus.AVAILABLE: TransitionReason.RESERVATION_EXPIRED,
+}
+
+
 class InvalidTransitionError(Exception):
     """R2 does not allow the requested status change."""
 
-    def __init__(self, current: UnitStatus, target: UnitStatus) -> None:
-        super().__init__(f"A unit cannot change from {current} to {target}.")
+    def __init__(self, current: UnitStatus, target: UnitStatus, detail: str = "") -> None:
+        why = f": {detail}" if detail else ""
+        super().__init__(f"A unit cannot change from {current} to {target}{why}.")
         self.current = current
         self.target = target
 
@@ -66,6 +83,26 @@ RESERVATION_CLOSING_STATUS: Final = {
     UnitStatus.AVAILABLE: ReservationStatus.EXPIRED,
     UnitStatus.DISCARDED: ReservationStatus.UNIT_DISCARDED,
 }
+
+
+def ensure_effective_transition(
+    current: UnitStatus, target: UnitStatus, reason: TransitionReason, effective: UnitStatus
+) -> None:
+    """R2 and R5 for changing a stored unit at an instant; effective is its effective status
+    then (effective_unit_status), with the expiries that are not persisted yet.
+
+    The change must be allowed for this reason. An expiry reason records a change the effective
+    status already applies, so target must be that status: R5 wins over R2 because the effective
+    status applies it. Any other reason acts on a unit with no pending expiry, whose stored status
+    is still its effective one: an expired unit is never reserved, transfused or withdrawn (its
+    expiry is recorded instead), and a reservation whose hold ended is never transfused.
+    """
+    ensure_transition(current, target)
+    if reason not in TRANSITION_REASONS[current, target]:
+        raise InvalidTransitionError(current, target, f"{reason} does not cause it")
+    expected = target if reason in EXPIRY_REASONS.values() else current
+    if effective != expected:
+        raise InvalidTransitionError(current, target, f"the unit is effectively {effective}")
 
 
 # R2: a reservation not used within 24 hours of elapsed time returns the unit to available.

@@ -7,12 +7,14 @@ import pytest
 
 from blood_bank.domain.lifecycle import (
     RESERVATION_CLOSING_STATUS,
+    TRANSITION_REASONS,
     InvalidTransitionError,
     ReservationStatus,
     TransitionReason,
     UnitStatus,
     effective_reservation_status,
     effective_unit_status,
+    ensure_effective_transition,
     ensure_transition,
     reservation_expires_at,
 )
@@ -289,3 +291,76 @@ def test_r2_a_reservation_closes_with_the_status_its_unit_leaves_reserved_for():
         "available": "expired",
         "discarded": "unit_discarded",
     }
+
+
+def test_r2_each_change_has_its_reasons():
+    """Creating a unit (donation_registered, imported) is not a change of status."""
+    reasons = {
+        (current.value, target.value): {reason.value for reason in allowed}
+        for (current, target), allowed in TRANSITION_REASONS.items()
+    }
+    assert reasons == {
+        ("available", "reserved"): {"reserved"},
+        ("reserved", "transfused"): {"transfused"},
+        ("reserved", "available"): {"reservation_expired"},
+        ("available", "discarded"): {"expired", "manual_discard"},
+        ("reserved", "discarded"): {"expired", "manual_discard"},
+    }
+
+
+# (current, target, reason, effective status of the unit at the instant of the change)
+APPLICABLE = [
+    ("available", "reserved", "reserved", "available"),
+    ("reserved", "transfused", "transfused", "reserved"),
+    ("reserved", "available", "reservation_expired", "available"),
+    ("available", "discarded", "expired", "discarded"),
+    ("reserved", "discarded", "expired", "discarded"),
+    ("available", "discarded", "manual_discard", "available"),
+    ("reserved", "discarded", "manual_discard", "reserved"),
+]
+NOT_APPLICABLE = [
+    pytest.param("available", "reserved", "reserved", "discarded", id="reserve an expired unit"),
+    pytest.param(
+        "reserved", "transfused", "transfused", "discarded", id="transfuse an expired unit"
+    ),
+    pytest.param("reserved", "transfused", "transfused", "available", id="transfuse an ended hold"),
+    pytest.param(
+        "reserved", "available", "reservation_expired", "reserved", id="release a current hold"
+    ),
+    pytest.param(
+        "reserved", "available", "reservation_expired", "discarded", id="release an expired unit"
+    ),
+    pytest.param("available", "discarded", "expired", "available", id="expire a valid unit"),
+    pytest.param(
+        "available", "discarded", "manual_discard", "discarded", id="withdraw an expired unit"
+    ),
+    pytest.param(
+        "reserved", "discarded", "manual_discard", "available", id="withdraw an ended hold"
+    ),
+    pytest.param(
+        "available", "discarded", "transfused", "available", id="reason of another change"
+    ),
+    pytest.param("available", "reserved", "manual_discard", "available", id="discard reason"),
+    pytest.param("reserved", "available", "expired", "available", id="unit expiry releases"),
+    pytest.param("available", "discarded", "imported", "discarded", id="creation reason"),
+    pytest.param("discarded", "available", "reservation_expired", "available", id="terminal"),
+]
+
+
+@pytest.mark.parametrize(("current", "target", "reason", "effective"), APPLICABLE)
+def test_r2_r5_a_change_applies_when_its_reason_matches_the_effective_status(
+    current, target, reason, effective
+):
+    """An expiry reason records what the effective status already applies; any other reason acts
+    on a unit with no pending expiry."""
+    ensure_effective_transition(
+        UnitStatus(current), UnitStatus(target), TransitionReason(reason), UnitStatus(effective)
+    )
+
+
+@pytest.mark.parametrize(("current", "target", "reason", "effective"), NOT_APPLICABLE)
+def test_r2_r5_any_other_change_is_rejected(current, target, reason, effective):
+    with pytest.raises(InvalidTransitionError):
+        ensure_effective_transition(
+            UnitStatus(current), UnitStatus(target), TransitionReason(reason), UnitStatus(effective)
+        )
