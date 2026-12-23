@@ -4,7 +4,7 @@ import hashlib
 import json
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Final
 
 from blood_bank.domain.allocation import Allocation, CandidateUnit, select_units
@@ -137,24 +137,32 @@ def _find_request(request_id: str) -> BloodRequest | None:
 
 
 def _result(tx: InventoryTransaction, stored: BloodRequest, *, replayed: bool) -> AllocationResult:
-    reservations = stored.reservations.select_related("unit").order_by("id")
     return AllocationResult(
         request=stored,
         replayed=replayed,
         at=tx.at,
-        reservations=tuple(
-            (
-                reservation,
-                effective_reservation_status(
-                    ReservationStatus(reservation.status),
-                    reservation.unit.expires_on,
-                    reservation.expires_at,
-                    at=tx.at,
-                    today=tx.today,
-                ),
-            )
-            for reservation in reservations
-        ),
+        reservations=effective_reservations(stored, at=tx.at, today=tx.today),
+    )
+
+
+def effective_reservations(
+    request: BloodRequest, *, at: datetime, today: date
+) -> tuple[tuple[Reservation, ReservationStatus], ...]:
+    """A request's reservations in priority (creation) order, each with its effective status at
+    at; today is the local date of at. One query, with their units."""
+    reservations = request.reservations.select_related("unit").order_by("id")
+    return tuple(
+        (
+            reservation,
+            effective_reservation_status(
+                ReservationStatus(reservation.status),
+                reservation.unit.expires_on,
+                reservation.expires_at,
+                at=at,
+                today=today,
+            ),
+        )
+        for reservation in reservations
     )
 
 
