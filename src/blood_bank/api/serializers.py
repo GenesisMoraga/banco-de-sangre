@@ -13,12 +13,17 @@ from blood_bank.domain.allocation import AllocationOutcome, RejectionReason
 from blood_bank.domain.blood import BloodGroup, Component
 from blood_bank.domain.lifecycle import ReservationStatus, UnitStatus
 from blood_bank.errors import ErrorCode
-from blood_bank.models import CODE_LENGTH, ID_LENGTH, BloodUnit, BloodUnitEvent, Reservation
+from blood_bank.models import (
+    CODE_LENGTH,
+    ID_LENGTH,
+    MAX_INTEGER,
+    BloodUnit,
+    BloodUnitEvent,
+    Reservation,
+    is_url_segment,
+)
 from blood_bank.services.allocation import BloodRequestInput
 from blood_bank.services.donations import DonationInput
-
-# The largest value of a PostgreSQL integer column.
-MAX_QUANTITY: Final = 2_147_483_647
 
 
 def _choices(enum, **kwargs) -> serializers.ChoiceField:
@@ -29,10 +34,8 @@ def _choices(enum, **kwargs) -> serializers.ChoiceField:
 
 
 def _path_segment(value: str) -> None:
-    """An identifier its URL can address (D9). The str converter of a route never matches a /,
-    even encoded as %2F, and clients resolve . and .. as dot segments of the path (RFC 3986), even
-    encoded. Any other character reaches the route when percent-encoded."""
-    if "/" in value or value in {".", ".."}:
+    """An identifier its URL can address (D9)."""
+    if not is_url_segment(value):
         raise serializers.ValidationError("Must not contain / nor be . or ..: it is part of a URL.")
 
 
@@ -79,7 +82,7 @@ class BloodRequestSerializer(serializers.Serializer):
     patient_id_type = serializers.CharField(max_length=CODE_LENGTH)
     recipient_blood_group = _choices(BloodGroup)
     component = _choices(Component)
-    requested_quantity = serializers.IntegerField(min_value=1, max_value=MAX_QUANTITY)
+    requested_quantity = serializers.IntegerField(min_value=1, max_value=MAX_INTEGER)
     allow_partial = serializers.BooleanField(
         default=False, help_text="Por ahora solo false: la reserva parcial aún no está disponible."
     )

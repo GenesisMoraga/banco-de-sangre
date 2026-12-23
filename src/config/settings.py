@@ -1,6 +1,7 @@
 """Django settings. All environment-specific values come from environment variables."""
 
 import os
+from datetime import datetime
 from pathlib import Path
 
 import dj_database_url
@@ -25,6 +26,22 @@ def bool_env(name: str, default: bool) -> bool:
     if value.lower() in ("false", "0"):
         return False
     raise ImproperlyConfigured(f"{name} must be 'true' or 'false', got {value!r}.")
+
+
+def fixed_now(value: str | None) -> datetime | None:
+    """FIXED_NOW: the instant blood_bank.clock answers in the demo (ISO 8601 with its offset).
+    Empty or unset: the real clock."""
+    if not value:
+        return None
+    try:
+        instant = datetime.fromisoformat(value)
+    except ValueError:
+        instant = None
+    if instant is None or instant.utcoffset() is None:
+        raise ImproperlyConfigured(
+            f"FIXED_NOW must be an ISO 8601 instant with its offset, got {value!r}."
+        )
+    return instant
 
 
 def database_config() -> dict:
@@ -80,11 +97,19 @@ WSGI_APPLICATION = "config.wsgi.application"
 
 # PostgreSQL only: there is deliberately no SQLite fallback.
 DATABASES = {"default": database_config()}
+# The PostgreSQL service of the Compose demo: its name only resolves inside the project's network.
+LOCAL_DATABASE_HOST = "db"
+# Whether DATABASES came from DATABASE_URL: a deliberate external database, never the local demo
+# (reset_demo refuses it). Docker Compose always empties DATABASE_URL.
+DATABASE_FROM_URL = bool(os.environ.get("DATABASE_URL"))
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 # The files bootstrap imports: the original challenge files unless DATASET_DIR names another
 # directory with the same files and formats.
 DATASET_DIR = Path(os.environ.get("DATASET_DIR") or ORIGINAL_DATASET_DIR)
+
+# A fixed current instant for the demo (plan section 4), e.g. 2026-12-16T16:00:00-03:00.
+FIXED_NOW = fixed_now(os.environ.get("FIXED_NOW"))
 
 LANGUAGE_CODE = "en-us"
 USE_I18N = False
@@ -112,11 +137,14 @@ SPECTACULAR_SETTINGS = {
         "datos son ficticios. Los estados que informa la API son los efectivos en el instante "
         "de la operación (`as_of`). Los errores tienen siempre la forma "
         '`{"error": {"code", "message", "details"}}`; el código es el contrato.\n\n'
-        "Los ejemplos siguen una misma secuencia sobre el dataset original recién importado "
-        "(16-12-2026 a las 08:00), desde las 16:00 de ese día y en el orden de las operaciones: "
-        "donación, solicitud, reintento, solicitud sin stock, consultas, transfusión y baja. Con "
-        "otra hora, o después de otras operaciones, las unidades elegidas, los identificadores y "
-        "los instantes pueden cambiar."
+        "Los ejemplos siguen una misma secuencia sobre la base que deja `make up`: el dataset "
+        "original importado el 16-12-2026 a las 08:00 y sus solicitudes procesadas hasta las "
+        "15:00, con la API a las 16:00 (`FIXED_NOW`). Orden: donación, solicitud, reintento, "
+        "solicitud sin stock suficiente, consultas, transfusión y baja. Para transfundir, use el "
+        "`id` de la reserva que devolvió la solicitud. Los cuerpos de entrada sirven tal cual; "
+        "en las respuestas, las unidades elegidas, los conteos y los identificadores generados "
+        "(reservas, eventos) dependen del estado del inventario y cambian después de otras "
+        "operaciones."
     ),
     "VERSION": "1.0.0",
     "SERVE_INCLUDE_SCHEMA": False,

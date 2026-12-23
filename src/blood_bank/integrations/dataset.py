@@ -9,19 +9,22 @@ import re
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Final
+
+from django.utils import timezone
 
 from blood_bank.domain.blood import BloodGroup, Component
 from blood_bank.domain.lifecycle import UnitStatus
 from blood_bank.integrations.mappings import BLOOD_GROUPS, COMPONENTS, UNIT_STATUSES, YES_NO
-from blood_bank.models import CODE_LENGTH, ID_LENGTH, NAME_LENGTH
+from blood_bank.models import CODE_LENGTH, ID_LENGTH, MAX_INTEGER, NAME_LENGTH, is_url_segment
 
 UNITS_FILE: Final = "unidades.csv"
 DONORS_FILE: Final = "donantes.csv"
 FACILITIES_FILE: Final = "establecimientos.csv"
 THRESHOLDS_FILE: Final = "umbrales.json"
+REQUESTS_FILE: Final = "solicitudes.jsonl"
 
 _UNIT_COLUMNS: Final = ("unidad_id", "grupo", "componente", "fecha_extraccion", "estado")
 _DONOR_COLUMNS: Final = ("donante_id", "grupo", "fecha_ultima_donacion", "diferido")
@@ -38,6 +41,19 @@ _STOCK_THRESHOLDS: Final = "umbral_stock_disponible_por_grupo"
 _EXPIRY_ALERT_DAYS: Final = "alerta_vencimiento_dias"
 # The files' date format (LEEME.txt): date.fromisoformat alone also accepts other ISO forms.
 _DATE: Final = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_LOCAL_TIME: Final = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}")
+_REQUEST_KEYS: Final = (
+    "request_id",
+    "establecimiento_deis",
+    "paciente_id",
+    "tipo_identificador",
+    "receptor_grupo",
+    "componente",
+    "cantidad",
+    "fecha_hora",
+)
+_REQUEST_CODES: Final = ("establecimiento_deis", "tipo_identificador")
+_REQUEST_QUANTITY: Final = "cantidad"
 
 
 class DatasetError(Exception):
@@ -93,6 +109,22 @@ class Dataset:
 
 
 @dataclass(frozen=True)
+class RequestRecord:
+    """A line of solicitudes.jsonl. A request_id may repeat: the repeated line is a client retry
+    (R6), which the reader keeps for the services to answer."""
+
+    request_id: str
+    facility_id: str
+    patient_id: str
+    patient_id_type: str
+    recipient_blood_group: BloodGroup
+    component: Component
+    quantity: int
+    # When the client asked: the file's local time, in settings.TIME_ZONE (America/Santiago).
+    requested_at: datetime
+
+
+@dataclass(frozen=True)
 class Thresholds:
     """The configurable thresholds of R7, as umbrales.json gives them."""
 
@@ -130,6 +162,14 @@ class _Row:
             with suppress(ValueError):
                 return date.fromisoformat(value)
         raise self.error(field, f"invalid date {value!r}, expected YYYY-MM-DD")
+
+    def local_time(self, field: str) -> datetime:
+        """A YYYY-MM-DD HH:MM time in settings.TIME_ZONE, as an aware instant."""
+        value = self.values[field]
+        if _LOCAL_TIME.fullmatch(value):
+            with suppress(ValueError):
+                return timezone.make_aware(datetime.fromisoformat(value))
+        raise self.error(field, f"invalid time {value!r}, expected YYYY-MM-DD HH:MM")
 
     def choice[T](self, field: str, mapping: Mapping[str, T]) -> T:
         value = self.values[field]
@@ -171,6 +211,60 @@ def read_thresholds(path: Path) -> Thresholds:
     return Thresholds(
         stock_by_group=_counts(file, _STOCK_THRESHOLDS, data[_STOCK_THRESHOLDS], BLOOD_GROUPS),
         expiry_alert_days=_counts(file, _EXPIRY_ALERT_DAYS, data[_EXPIRY_ALERT_DAYS], COMPONENTS),
+    )
+
+
+def read_requests(path: Path) -> tuple[RequestRecord, ...]:
+    """Read and validate every line of a requests file (JSON Lines), in the file's order."""
+    file = path.name
+    records = []
+    for line, text in enumerate(_decode(path).splitlines(), start=1):
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as error:
+            raise DatasetError(file, f"invalid JSON ({error.msg})", line=line) from error
+        if not isinstance(data, dict):
+            raise DatasetError(file, "expected a JSON object", line=line)
+        problems = [key for key in _REQUEST_KEYS if key not in data]
+        problems += [key for key in data if key not in _REQUEST_KEYS]
+        if problems:
+            raise DatasetError(file, "missing or unexpected key", line=line, field=problems[0])
+        records.append(_request(file, line, data))
+    return tuple(records)
+
+
+def _request(file: str, line: int, data: dict) -> RequestRecord:
+    values = {}
+    for key, value in data.items():
+        # The codes are JSON numbers in the file and text everywhere else.
+        if key in _REQUEST_CODES and type(value) is int:
+            value = str(value)
+        if key != _REQUEST_QUANTITY and not isinstance(value, str):
+            raise DatasetError(file, f"expected text, found {value!r}", line=line, field=key)
+        values[key] = value
+    quantity = data[_REQUEST_QUANTITY]
+    # bool is an int in Python, never a quantity here.
+    if type(quantity) is not int or not 1 <= quantity <= MAX_INTEGER:
+        raise DatasetError(
+            file,
+            f"invalid value {quantity!r}, expected a whole number from 1 to {MAX_INTEGER}",
+            line=line,
+            field=_REQUEST_QUANTITY,
+        )
+    row = _Row(file, line, values)
+    request_id = row.text("request_id", ID_LENGTH)
+    # The API addresses a request by its id (GET /blood-requests/{request_id}/).
+    if not is_url_segment(request_id):
+        raise row.error("request_id", f"value {request_id!r} cannot be part of a URL (/, . or ..)")
+    return RequestRecord(
+        request_id=request_id,
+        facility_id=row.text("establecimiento_deis", CODE_LENGTH),
+        patient_id=row.text("paciente_id", ID_LENGTH),
+        patient_id_type=row.text("tipo_identificador", CODE_LENGTH),
+        recipient_blood_group=row.choice("receptor_grupo", BLOOD_GROUPS),
+        component=row.choice("componente", COMPONENTS),
+        quantity=quantity,
+        requested_at=row.local_time("fecha_hora"),
     )
 
 

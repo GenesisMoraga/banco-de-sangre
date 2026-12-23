@@ -7,6 +7,27 @@ x-postgres-credentials: &postgres-credentials
   POSTGRES_USER: "${POSTGRES_USER:?Missing .env - run make .env or copy .env.example to .env}"
   POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Missing .env - run make .env or copy .env.example to .env}"
 
+# The runtime image and its configuration, shared by bootstrap, api and maintenance. Each service
+# builds it from the same cache.
+x-runtime: &runtime
+  build:
+    context: .
+    target: runtime
+  env_file: .env
+
+# The demo clock (plan section 4): the API and the maintenance answer as at 16:00 on 16-12-2026,
+# after the replay of the dataset's requests (08:12 to 15:00). FIXED_NOW= (empty) in the shell or
+# in .env runs them on the real clock.
+x-demo-clock: &demo-clock "${FIXED_NOW-2026-12-16T16:00:00-03:00}"
+
+# How every Django service reaches PostgreSQL: always this project's db service (D15). Literal
+# values override .env and the shell, so neither DATABASE_URL nor POSTGRES_HOST can point the demo,
+# its bootstrap, its maintenance, a reset or the tests at another server.
+x-local-database: &local-database
+  <<: *postgres-credentials
+  POSTGRES_HOST: db
+  DATABASE_URL: ""
+
 services:
   db:
     image: postgres:17
@@ -21,14 +42,23 @@ services:
       timeout: 5s
       retries: 30
 
+  # One-shot: migrations, the dataset import at 08:00 and the replay of its requests, under the
+  # initialization lock. Safe to run again: nothing already stored is written twice. If it fails,
+  # api and maintenance do not start and docker compose logs bootstrap says why.
+  bootstrap:
+    <<: *runtime
+    command: ["python", "src/manage.py", "bootstrap", "--demo"]
+    environment: *local-database
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+
   api:
-    build:
-      context: .
-      target: runtime
-    env_file: .env
+    <<: *runtime
     environment:
-      <<: *postgres-credentials
-      POSTGRES_HOST: db
+      <<: *local-database
+      FIXED_NOW: *demo-clock
     # Published on localhost only: the API has no authentication and uses example secrets.
     ports:
       - "127.0.0.1:8000:8000"
@@ -49,6 +79,21 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      bootstrap:
+        condition: service_completed_successfully
+
+  # Persists the due expiries every minute (R5, R2); correctness never depends on it.
+  maintenance:
+    <<: *runtime
+    command: ["python", "src/manage.py", "run_maintenance", "--loop"]
+    environment:
+      <<: *local-database
+      FIXED_NOW: *demo-clock
+    depends_on:
+      db:
+        condition: service_healthy
+      bootstrap:
+        condition: service_completed_successfully
 
   # Tooling container used by the Makefile (tests, lint, formatting).
   dev:
@@ -58,10 +103,9 @@ services:
     profiles: ["dev"]
     env_file: .env
     environment:
-      <<: *postgres-credentials
-      # Tests and tools always use the local database, never an external DATABASE_URL from .env.
-      DATABASE_URL: ""
-      POSTGRES_HOST: db
+      <<: *local-database
+      # Tests control the clock themselves: never the demo's fixed instant.
+      FIXED_NOW: ""
       UV_CACHE_DIR: /tmp/uv-cache
     volumes:
       - .:/app

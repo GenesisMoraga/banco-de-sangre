@@ -1,28 +1,22 @@
-"""D10: the OpenAPI examples run as documented on the original dataset, at the demo's instants:
-imported at 08:00 on 16-12, used from 16:00 (plan section 4). Every payload, identifier and
-expected response is read from the generated schema, never copied here; the expectations are
-what the documentation promises."""
+"""D10: the OpenAPI examples run as documented on the database make up leaves: bootstrap --demo
+(the original dataset imported at 08:00 on 16-12 and its requests replayed), then the API at
+FIXED_NOW, 16:00 (plan section 4). Every payload, identifier and expected response is read from
+the generated schema, never copied here; the expectations are what the documentation promises.
+The reservation to transfuse is the one the request answered, as an evaluator would take it."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime
+from io import StringIO
 
 import pytest
+from django.core.management import call_command
 
-from blood_bank import clock
-from blood_bank.integrations.dataset import read_dataset
-from blood_bank.services.dataset_import import import_dataset
-from blood_bank.tests.conftest import FakeClock
 from blood_bank.tests.integrity import assert_invariants
-from config.paths import ORIGINAL_DATASET_DIR
 
-# America/Santiago in December.
-SANTIAGO = timezone(timedelta(hours=-3))
+# The demo's FIXED_NOW: 16:00 in Santiago (UTC-3 in December).
+DEMO_NOW = datetime(2026, 12, 16, 19, 0, tzinfo=UTC)
 
 DONATIONS = "/api/donations/"
 REQUESTS = "/api/blood-requests/"
-
-
-def at(hour: int, minute: int = 0) -> datetime:
-    return datetime(2026, 12, 16, hour, minute, tzinfo=SANTIAGO)
 
 
 class Examples:
@@ -47,12 +41,11 @@ class Examples:
 
 
 @pytest.mark.django_db(transaction=True, reset_sequences=True)
-def test_d10_the_examples_run_as_documented_on_the_original_dataset(api_client, monkeypatch):
+def test_d10_the_examples_run_as_documented_after_make_up(api_client, settings):
     """A fresh demo database: the identifiers in the examples are those it assigns."""
-    import_dataset(read_dataset(ORIGINAL_DATASET_DIR), FakeClock(at(8)))
+    call_command("bootstrap", demo=True, stdout=StringIO())
+    settings.FIXED_NOW = DEMO_NOW
     examples = Examples(api_client.get("/api/schema/?format=json").json())
-    api_clock = FakeClock(at(16))
-    monkeypatch.setattr(clock, "now", api_clock)
 
     def post(path: str, body: dict | None = None):
         return api_client.post(path, body, format="json")
@@ -69,7 +62,6 @@ def test_d10_the_examples_run_as_documented_on_the_original_dataset(api_client, 
         201,
         examples.response(REQUESTS, "post", 201, "Reservada"),
     )
-    api_clock.advance(timedelta(minutes=5))
     replayed = post(REQUESTS, request)
     assert (replayed.status_code, replayed.json()) == (
         200,
@@ -81,7 +73,6 @@ def test_d10_the_examples_run_as_documented_on_the_original_dataset(api_client, 
         examples.response(REQUESTS, "post", 201, "Rechazada"),
     )
 
-    api_clock.advance(timedelta(minutes=5))
     detail_path = "/api/blood-requests/{request_id}/"
     detail = api_client.get(f"{REQUESTS}{request['request_id']}/")
     assert (detail.status_code, detail.json()) == (
@@ -103,7 +94,6 @@ def test_d10_the_examples_run_as_documented_on_the_original_dataset(api_client, 
     response = api_client.get("/api/donors/call-list/", {"blood_group": call_list["blood_group"]})
     assert (response.status_code, response.json()) == (200, call_list)
 
-    api_clock.advance(timedelta(minutes=20))
     transfuse_path = "/api/reservations/{reservation_id}/transfuse/"
     transfused = post(f"/api/reservations/{reservation['id']}/transfuse/")
     assert (transfused.status_code, transfused.json()) == (
@@ -111,7 +101,6 @@ def test_d10_the_examples_run_as_documented_on_the_original_dataset(api_client, 
         examples.response(transfuse_path, "post", 200, "Transfundida"),
     )
 
-    api_clock.advance(timedelta(minutes=15))
     discard_path = "/api/units/{unit_id}/discard/"
     discarded_event = examples.response(discard_path, "post", 200, "Descartada")
     discarded = post(

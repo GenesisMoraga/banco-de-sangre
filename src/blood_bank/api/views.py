@@ -63,6 +63,7 @@ class DonationsView(APIView):
                 E.UNKNOWN_DONOR,
                 E.DONOR_BLOOD_GROUP_MISMATCH,
                 E.INVENTORY_BUSY,
+                invalid=openapi.INVALID_DONATION,
             ),
         },
         parameters=[openapi.RETRY_AFTER],
@@ -204,6 +205,7 @@ class DiscardView(APIView):
                 E.INVALID_STATE_TRANSITION,
                 E.INVENTORY_BUSY,
                 E.CLOCK_REGRESSION,
+                invalid=openapi.INVALID_DISCARD,
             ),
         },
         parameters=[openapi.RETRY_AFTER],
@@ -250,7 +252,10 @@ class DonorCallListView(APIView):
                 description="Grupo sanguíneo. En la URL, + se escribe %2B: `blood_group=O%2B`.",
             )
         ],
-        responses={200: DonorCallListSerializer, **openapi.errors(E.VALIDATION_ERROR)},
+        responses={
+            200: DonorCallListSerializer,
+            **openapi.errors(E.VALIDATION_ERROR, invalid=openapi.INVALID_CALL_LIST),
+        },
         examples=openapi.CALL_LIST_EXAMPLES,
     )
     def get(self, request):

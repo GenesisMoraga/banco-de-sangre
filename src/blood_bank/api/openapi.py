@@ -61,18 +61,18 @@ _ERROR_EXAMPLES: Final[dict[ErrorCode, tuple[str, str, dict]]] = {
     ),
     ErrorCode.RESERVATION_NOT_ACTIVE: (
         "La reserva ya no está activa",
-        "Reservation 15 cannot be transfused: it is transfused.",
-        {"reservation_id": 15, "status": "transfused"},
+        "Reservation 72 cannot be transfused: it is transfused.",
+        {"reservation_id": 72, "status": "transfused"},
     ),
     ErrorCode.RESERVATION_EXPIRED: (
         "Terminaron las 24 h de la reserva (la liberación queda registrada)",
-        "Reservation 15 cannot be transfused: its 24-hour hold is over.",
-        {"reservation_id": 15, "status": "expired"},
+        "Reservation 72 cannot be transfused: its 24-hour hold is over.",
+        {"reservation_id": 72, "status": "expired"},
     ),
     ErrorCode.UNIT_EXPIRED: (
         "La unidad venció (el descarte queda registrado)",
-        "Reservation 15 cannot be transfused: its unit has expired.",
-        {"reservation_id": 15, "status": "unit_discarded"},
+        "Reservation 72 cannot be transfused: its unit has expired.",
+        {"reservation_id": 72, "status": "unit_discarded"},
     ),
     ErrorCode.INVALID_STATE_TRANSITION: (
         "La unidad ya está transfundida o descartada",
@@ -121,6 +121,13 @@ _ERROR_EXAMPLES: Final[dict[ErrorCode, tuple[str, str, dict]]] = {
     ),
 }
 
+# The VALIDATION_ERROR details of the operations whose fields differ from the default example.
+INVALID_DONATION: Final = {
+    "collected_on": ["Date has wrong format. Use one of these formats instead: YYYY-MM-DD."]
+}
+INVALID_DISCARD: Final = {"reason": ["This field may not be blank."]}
+INVALID_CALL_LIST: Final = {"blood_group": ["This field is required."]}
+
 _STATUS_DESCRIPTIONS: Final = {
     400: "Solicitud inválida.",
     404: "No existe.",
@@ -131,8 +138,9 @@ _STATUS_DESCRIPTIONS: Final = {
 }
 
 
-def errors(*codes: ErrorCode) -> dict[int, OpenApiResponse]:
-    """The documented error responses of an operation, grouped by HTTP status."""
+def errors(*codes: ErrorCode, invalid: dict | None = None) -> dict[int, OpenApiResponse]:
+    """The documented error responses of an operation, grouped by HTTP status. invalid: the
+    details of its VALIDATION_ERROR example, with the operation's own fields."""
     by_status: dict[int, list[ErrorCode]] = defaultdict(list)
     for code in (*codes, ErrorCode.INTERNAL_ERROR):
         by_status[STATUS_BY_CODE[code]].append(code)
@@ -140,14 +148,16 @@ def errors(*codes: ErrorCode) -> dict[int, OpenApiResponse]:
         status: OpenApiResponse(
             ErrorResponseSerializer,
             description=_STATUS_DESCRIPTIONS[status],
-            examples=[_error_example(code, status) for code in status_codes],
+            examples=[_error_example(code, status, invalid) for code in status_codes],
         )
         for status, status_codes in by_status.items()
     }
 
 
-def _error_example(code: ErrorCode, status: int) -> OpenApiExample:
+def _error_example(code: ErrorCode, status: int, invalid: dict | None) -> OpenApiExample:
     summary, message, details = _ERROR_EXAMPLES[code]
+    if code == ErrorCode.VALIDATION_ERROR and invalid is not None:
+        details = invalid
     return OpenApiExample(
         code.value,
         summary=summary,
@@ -181,10 +191,12 @@ def request_example(name: str, summary: str, value: dict) -> OpenApiExample:
 
 
 # --- examples ----------------------------------------------------------------------------------
-# Documentation only, never read by the business logic. They follow one story on a fresh demo
-# database, which test_api_examples runs: the original dataset imported at 08:00 on 16-12, then
-# these operations from 16:00 (plan section 4), in this order. Their identifiers do not exist
-# in the dataset (REQ-DEMO-*, U-2001), and their units are the ones the rules pick.
+# Documentation only, never read by the business logic. They follow one story on the database
+# that make up leaves, which test_api_examples runs: bootstrap --demo (the dataset imported at
+# 08:00 on 16-12 and its requests replayed up to 15:00), then these operations at FIXED_NOW, 16:00
+# (plan section 4), in this order. Their identifiers do not exist in the dataset (REQ-DEMO-*,
+# U-2001); the units, counts and generated ids (reservation, events) are the ones that database
+# gives, and change after other operations.
 
 DONATION: Final = {
     "unit_id": "U-2001",
@@ -229,16 +241,16 @@ _FULFILLED = {
     "outcome": "fulfilled",
     "rejection_reason": None,
     "reserved_quantity": 1,
-    "available_compatible_units": 38,
+    "available_compatible_units": 18,
     "shortfall": 0,
     "unfulfilled_quantity": 0,
     "as_of": "2026-12-16T16:00:00-03:00",
     "reservations": [
         {
-            "id": 15,
-            "unit_id": "U-1091",
+            "id": 72,
+            "unit_id": "U-1137",
             "blood_group": "O+",
-            "expires_on": "2026-12-20",
+            "expires_on": "2027-01-05",
             "status": "active",
             "expires_at": "2026-12-17T16:00:00-03:00",
         }
@@ -246,29 +258,26 @@ _FULFILLED = {
 }
 _REJECTED = _FULFILLED | {
     "request_id": "REQ-DEMO-2",
-    "recipient_blood_group": "O-",
+    "recipient_blood_group": "A-",
     "requested_quantity": 30,
-    "requested_at": "2026-12-16T16:05:00-03:00",
-    "processed_at": "2026-12-16T16:05:00-03:00",
     "outcome": "rejected",
     "rejection_reason": "insufficient_compatible_units",
     "reserved_quantity": 0,
-    "available_compatible_units": 9,
-    "shortfall": 21,
+    "available_compatible_units": 3,
+    "shortfall": 27,
     "unfulfilled_quantity": 30,
-    "as_of": "2026-12-16T16:05:00-03:00",
     "reservations": [],
 }
 BLOOD_REQUEST_EXAMPLES: Final = [
     request_example("Solicitud", "Una unidad para un receptor O+", REQUEST),
     request_example(
         "SinStock",
-        "30 unidades para un receptor O-, que solo recibe O-",
+        "30 unidades para un receptor A-, que recibe A- y O-",
         REQUEST
         | {
             "request_id": "REQ-DEMO-2",
             "patient_id": "PAC-901",
-            "recipient_blood_group": "O-",
+            "recipient_blood_group": "A-",
             "requested_quantity": 30,
         },
     ),
@@ -280,14 +289,14 @@ BLOOD_REQUEST_EXAMPLES: Final = [
     ),
     success(
         "Rechazada",
-        "Rechazada, todo o nada: 9 compatibles para 30",
+        "Rechazada, todo o nada: 3 compatibles para 30",
         _REJECTED | {"replayed": False},
         201,
     ),
     success(
         "Reintento",
         "Reintento: el resultado original, sin escribir",
-        _FULFILLED | {"as_of": "2026-12-16T16:05:00-03:00", "replayed": True},
+        _FULFILLED | {"replayed": True},
         200,
     ),
 ]
@@ -295,7 +304,7 @@ REQUEST_DETAIL_EXAMPLES: Final = [
     success(
         "Solicitud",
         "La solicitud cumplida, con su reserva vigente",
-        _FULFILLED | {"as_of": "2026-12-16T16:10:00-03:00"},
+        _FULFILLED,
         200,
     )
 ]
@@ -305,19 +314,19 @@ UNIT_EXAMPLES: Final = [
         "Unidad",
         "La unidad reservada y su bitácora",
         {
-            "unit_id": "U-1091",
+            "unit_id": "U-1137",
             "blood_group": "O+",
             "component": "red_cells",
-            "collected_on": "2026-11-08",
-            "expires_on": "2026-12-20",
+            "collected_on": "2026-11-24",
+            "expires_on": "2027-01-05",
             "status": "reserved",
             "donor_id": None,
             "created_at": "2026-12-16T08:00:00-03:00",
-            "as_of": "2026-12-16T16:10:00-03:00",
+            "as_of": "2026-12-16T16:00:00-03:00",
             "events": [
                 {
-                    "id": 91,
-                    "unit_id": "U-1091",
+                    "id": 137,
+                    "unit_id": "U-1137",
                     "from_status": None,
                     "to_status": "available",
                     "reason": "imported",
@@ -327,14 +336,14 @@ UNIT_EXAMPLES: Final = [
                     "request_id": None,
                 },
                 {
-                    "id": 218,
-                    "unit_id": "U-1091",
+                    "id": 275,
+                    "unit_id": "U-1137",
                     "from_status": "available",
                     "to_status": "reserved",
                     "reason": "reserved",
                     "note": "",
                     "occurred_at": "2026-12-16T16:00:00-03:00",
-                    "reservation_id": 15,
+                    "reservation_id": 72,
                     "request_id": "REQ-DEMO-1",
                 },
             ],
@@ -364,25 +373,27 @@ def _stock(group: str, available: int, threshold: int) -> dict:
 ALERT_EXAMPLES: Final = [
     success(
         "Alertas",
-        "Por vencer y grupos bajo su umbral",
+        "Por vencer y grupos bajo su umbral: tras el replay, los ocho",
         {
-            "as_of": "2026-12-16T16:10:00-03:00",
+            "as_of": "2026-12-16T16:00:00-03:00",
             "expiring_units": [
-                _expiring("U-1025", "A+", "red_cells", "2026-12-17", 1),
+                _expiring("U-1025", "A+", "red_cells", "2026-12-17", 1, "reserved"),
                 _expiring("U-1034", "AB+", "platelets", "2026-12-17", 1),
                 _expiring("U-1094", "B+", "red_cells", "2026-12-17", 1, "reserved"),
                 _expiring("U-1158", "O+", "platelets", "2026-12-17", 1),
-                _expiring("U-1058", "A+", "red_cells", "2026-12-18", 2),
-                _expiring("U-1156", "A+", "red_cells", "2026-12-18", 2),
-                _expiring("U-1012", "A+", "red_cells", "2026-12-19", 3),
+                _expiring("U-1058", "A+", "red_cells", "2026-12-18", 2, "reserved"),
+                _expiring("U-1156", "A+", "red_cells", "2026-12-18", 2, "reserved"),
+                _expiring("U-1012", "A+", "red_cells", "2026-12-19", 3, "reserved"),
             ],
             "low_stock": [
-                _stock("O-", 9, 10),
-                _stock("A-", 6, 8),
-                _stock("B-", 3, 4),
-                _stock("B+", 6, 10),
+                _stock("O-", 0, 10),
+                _stock("O+", 17, 25),
+                _stock("A-", 3, 8),
+                _stock("A+", 6, 20),
+                _stock("B-", 0, 4),
+                _stock("B+", 1, 10),
                 _stock("AB-", 0, 2),
-                _stock("AB+", 2, 4),
+                _stock("AB+", 0, 4),
             ],
         },
         200,
@@ -394,10 +405,10 @@ CALL_LIST_EXAMPLES: Final = [
         "Convocatoria",
         "Donantes O- elegibles, el de donación más antigua primero",
         {
-            "as_of": "2026-12-16T16:10:00-03:00",
+            "as_of": "2026-12-16T16:00:00-03:00",
             "blood_group": "O-",
             "group_in_low_stock_alert": True,
-            "available_units": 9,
+            "available_units": 0,
             "threshold": 10,
             "donors": [
                 {"donor_id": "D-63", "last_donation_on": "2026-06-26"},
@@ -416,14 +427,14 @@ TRANSFUSION_EXAMPLES: Final = [
         "Transfundida",
         "La reserva de REQ-DEMO-1, transfundida",
         {
-            "id": 15,
-            "unit_id": "U-1091",
+            "id": 72,
+            "unit_id": "U-1137",
             "request_id": "REQ-DEMO-1",
             "origin": "request",
             "status": "transfused",
             "created_at": "2026-12-16T16:00:00-03:00",
             "expires_at": "2026-12-17T16:00:00-03:00",
-            "finished_at": "2026-12-16T16:30:00-03:00",
+            "finished_at": "2026-12-16T16:00:00-03:00",
         },
         200,
     )
@@ -435,13 +446,13 @@ DISCARD_EXAMPLES: Final = [
         "Descartada",
         "El evento de la baja, con el motivo como nota",
         {
-            "id": 220,
+            "id": 277,
             "unit_id": "U-1001",
             "from_status": "available",
             "to_status": "discarded",
             "reason": "manual_discard",
             "note": "Bolsa dañada",
-            "occurred_at": "2026-12-16T16:45:00-03:00",
+            "occurred_at": "2026-12-16T16:00:00-03:00",
             "reservation_id": None,
             "request_id": None,
         },

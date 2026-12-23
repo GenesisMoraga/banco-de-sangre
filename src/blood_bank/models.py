@@ -18,6 +18,17 @@ ID_LENGTH: Final = 32
 # DEIS and N231 codes are identifiers, not quantities: text keeps any leading zeros.
 CODE_LENGTH: Final = 10
 NAME_LENGTH: Final = 255
+# The largest value of a PostgreSQL integer column, such as a requested quantity.
+MAX_INTEGER: Final = 2_147_483_647
+
+
+def is_url_segment(value: str) -> bool:
+    """Whether an identifier can be addressed as one segment of a URL path (D9, D16): a route's
+    str converter never matches a /, even encoded as %2F, and clients resolve . and .. as dot
+    segments (RFC 3986), even encoded. Any other character reaches the route percent-encoded."""
+    return "/" not in value and value not in {".", ".."}
+
+
 # The canonical order of the unit event log (plan 1.4): history, latest event, invariant checks
 # and API. Writes are serialized by the inventory lock, so id order is also write order.
 EVENT_ORDER: Final = ("occurred_at", "id")

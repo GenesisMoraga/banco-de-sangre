@@ -114,6 +114,23 @@ def test_d13_every_example_has_the_fields_of_its_schema(schema):
                 check(example["value"], content["schema"], f"{key} {status} {name}", True)
 
 
+def test_each_validation_error_example_names_fields_of_its_own_operation(schema):
+    """Codex's P3 (stage 10): a shared example named a field other operations do not have."""
+    components = schema["components"]["schemas"]
+    for (path, method), operation in operations(schema).items():
+        response = operation["responses"].get("400")
+        if response is None:
+            continue
+        examples = response["content"]["application/json"]["examples"]
+        details = examples["VALIDATIONERROR"]["value"]["error"]["details"]
+        fields = {parameter["name"] for parameter in operation.get("parameters", [])}
+        if "requestBody" in operation:
+            body = operation["requestBody"]["content"]["application/json"]["schema"]
+            fields |= set(components[body["$ref"].rsplit("/", 1)[1]]["properties"])
+        assert details, (path, method)
+        assert set(details) <= fields, (path, method, set(details), fields)
+
+
 def test_swagger_ui_is_served(api_client):
     response = api_client.get("/api/docs/")
     assert response.status_code == 200
