@@ -67,6 +67,7 @@ def assert_invariants() -> None:
     """
     violations = [
         *_unit_violations(),
+        *_request_violations(),
         *_reservation_violations(),
         *_history_violations(),
         *_reason_violations(),
@@ -87,6 +88,16 @@ def _unit_violations() -> Iterator[str]:
             yield f"{unit_id} has no events"
         elif event.to_status != status:
             yield f"{unit_id} is {status} but its latest event leads to {event.to_status}"
+
+
+def _request_violations() -> Iterator[str]:
+    """A request keeps every reservation it made, active or closed: a rejected one has none."""
+    made = Counter(
+        Reservation.objects.filter(request__isnull=False).values_list("request_id", flat=True)
+    )
+    for request_id, reserved in BloodRequest.objects.values_list("request_id", "reserved_quantity"):
+        if made[request_id] != reserved:
+            yield f"request {request_id} reserved {reserved} units, but has {made[request_id]}"
 
 
 def _reservation_violations() -> Iterator[str]:

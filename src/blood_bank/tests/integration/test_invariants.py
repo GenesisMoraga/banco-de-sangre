@@ -353,6 +353,54 @@ def test_h3_only_the_first_event_has_no_previous_status():
         assert_invariants()
 
 
+def reserve_for(request, unit, **fields):
+    """A reservation of unit for an existing request, opened at T1 with its event."""
+    reservation = create_reservation(
+        unit=unit, request=request, created_at=T1, expires_at=HOLD_END, **fields
+    )
+    create_event(
+        unit=unit,
+        from_status="available",
+        to_status="reserved",
+        reason="reserved",
+        reservation=reservation,
+        request=request,
+        occurred_at=T1,
+    )
+    return reservation
+
+
+def test_a_request_counts_its_active_and_closed_reservations():
+    request = create_request(
+        requested_quantity=2, available_compatible_units=2, reserved_quantity=2
+    )
+    reserve_for(request, donated("reserved"))
+    released = reserve_for(request, donated(), status="expired", finished_at=HOLD_END)
+    close(released, "available", "reservation_expired", at=HOLD_END)
+    assert_invariants()
+
+
+def test_a_request_has_as_many_reservations_as_it_reserved():
+    request = create_request(
+        requested_quantity=2, available_compatible_units=2, reserved_quantity=2
+    )
+    reserve_for(request, donated("reserved"))
+    with pytest.raises(AssertionError, match=f"request {request.pk} reserved 2 units, but has 1"):
+        assert_invariants()
+
+
+def test_a_rejected_request_has_no_reservations():
+    request = create_request(
+        outcome="rejected",
+        rejection_reason="no_compatible_units",
+        available_compatible_units=0,
+        reserved_quantity=0,
+    )
+    reserve_for(request, donated("reserved"))
+    with pytest.raises(AssertionError, match=f"request {request.pk} reserved 0 units, but has 1"):
+        assert_invariants()
+
+
 # Each change, its reasons and when they apply (R2, R5): see EVENT_REASONS in integrity.py.
 
 
